@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlencode
 
+import requests
+
 from askdiana import ConnectorService
 
 from . import constants as C
@@ -29,7 +31,6 @@ class ErpConnector(ConnectorService):
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
 
-    # ------------------------------------------------------------ ConnectorService API (/api/auth/*)
 
     def get_auth_url(self, install_id: str, redirect_uri: str) -> str:
         if self.pack.auth.methods == (C.AUTH_OAUTH2,):
@@ -71,7 +72,6 @@ class ErpConnector(ConnectorService):
         self._changed(install_id)
         return {"disconnected": True}
 
-    # ------------------------------------------------------------ used by the transport and data source
 
     def is_connected(self, install_id: str) -> bool:
         return self._is_connected(self._record(install_id))
@@ -91,7 +91,6 @@ class ErpConnector(ConnectorService):
                            f"{self.pack.label} no longer supports '{method}' sign-in. Reconnect your account.")
         return flow.session(install_id, record[C.TOKEN_CREDENTIALS], force_refresh=force_refresh)
 
-    # ------------------------------------------------------------ connect page (§14)
 
     def check_nonce(self, install_id: str, nonce: str) -> str:
         stored = self._nonce_record(install_id)
@@ -131,7 +130,6 @@ class ErpConnector(ConnectorService):
             C.TOKEN_ACCOUNT_LABEL: flow.account_label(values),
         }
 
-    # ------------------------------------------------------------ internals
 
     def _record(self, install_id: str | None) -> dict[str, Any]:
         return (self.get_tokens(install_id) or {}) if install_id else {}
@@ -169,10 +167,10 @@ class ErpConnector(ConnectorService):
         if not install_id:
             return {}
         try:
-            return self.client.get_data(install_id, C.CONNECT_NAMESPACE, C.CONNECT_NONCE_KEY) \
-                .get("data", {}).get("value") or {}
-        except Exception:
+            stored = self.client.get_data(install_id, C.CONNECT_NAMESPACE, C.CONNECT_NONCE_KEY)
+        except (requests.RequestException, RuntimeError):
             return {}
+        return stored.get("data", {}).get("value") or {}
 
     def _delete_nonce(self, install_id: str) -> None:
         self.client.delete_data(install_id, C.CONNECT_NAMESPACE, C.CONNECT_NONCE_KEY)

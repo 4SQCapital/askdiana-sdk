@@ -26,21 +26,27 @@ import copy
 import os
 import threading
 import time
+from typing import Any, Dict, List, Optional, Tuple
+
 import requests
-from typing import Optional, Dict, Any, List
 
 
-# How long to cache install metadata (config, scopes) before re-fetching.
-# Tunable via env so deployments with rapid config churn can shorten it.
-# Cache is invalidated immediately on any 4xx response so a revoke or
-# reinstall isn't stuck on stale data for the full TTL.
-_INSTALL_INFO_TTL = int(os.environ.get("ASKDIANA_SDK_CACHE_TTL", "30"))
+def _install_info_ttl() -> int:
+    """Seconds to cache install metadata; ASKDIANA_SDK_CACHE_TTL, default 30."""
+    return int(os.environ.get("ASKDIANA_SDK_CACHE_TTL", "30"))
 
 
 def _scope(scope: str) -> Optional[Dict[str, str]]:
     if scope not in ("install", "tenant"):
         raise ValueError("scope must be 'install' or 'tenant'")
     return {"scope": scope} if scope == "tenant" else None
+
+
+def _json(response: requests.Response) -> Dict[str, Any]:
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Non-JSON response from API ({response.status_code}): {response.text[:200]}") from exc
 
 
 class AskDianaClient:
@@ -67,11 +73,8 @@ class AskDianaClient:
         self.timeout = timeout
         self._session = requests.Session()
         self._session.verify = verify_ssl
-        self._session.headers.update({
-            "X-API-Key": self.api_key,
-        })
-        # TTL cache: install_id -> (expires_at, install_info_dict)
-        self._install_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._session.headers["X-API-Key"] = self.api_key
+        self._install_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._install_cache_lock = threading.Lock()
         self._context: Optional[str] = None
 
@@ -108,34 +111,19 @@ class AskDianaClient:
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Make an authenticated request to the Extension API."""
-        url = f"{self.base_url}/api/ext{path}"
-        headers = self._headers(install_id)
         response = self._session.request(
             method,
-            url,
-            headers=headers,
+            f"{self.base_url}/api/ext{path}",
+            headers=self._headers(install_id),
             params=params,
             json=json_body,
             timeout=self.timeout,
         )
-        # On any 4xx (revoked key, scope change, install disabled) drop the
-        # cached install snapshot so the next call hits the backend fresh
-        # instead of looping on stale state.
+        # A 4xx means a revoke, scope change or disabled install: don't serve the cached snapshot again.
         if 400 <= response.status_code < 500:
             self._invalidate_install_cache(install_id)
         response.raise_for_status()
-        try:
-            return response.json()
-        except ValueError:
-            raise RuntimeError(
-                f"Non-JSON response from API ({response.status_code}): "
-                f"{response.text[:200]}"
-            )
-
-    # ------------------------------------------------------------------ #
-    # Endpoints                                                            #
-    # ------------------------------------------------------------------ #
+        return _json(response)
 
     def list_documents(
         self,
@@ -309,7 +297,7 @@ class AskDianaClient:
                 return entry[1]
         info = self._request("GET", "/install", install_id)
         with self._install_cache_lock:
-            self._install_cache[install_id] = (time.time() + _INSTALL_INFO_TTL, info)
+            self._install_cache[install_id] = (time.time() + _install_info_ttl(), info)
         return info
 
     def upload_document(
@@ -339,31 +327,19 @@ class AskDianaClient:
                 "message": "Document accepted for processing"
             }
         """
-        url = f"{self.base_url}/api/ext/documents/upload"
-        headers = self._headers(install_id)
-        files = {"file": (file_name, file_content)}
         data: Dict[str, str] = {"source_type": source_type}
         if source_reference:
             data["source_reference"] = source_reference
 
-        # Use a longer timeout for file uploads — the backend needs time
-        # to receive, store, and begin processing the document.
-        upload_timeout = max(self.timeout, 300)
         response = self._session.post(
-            url,
-            headers=headers,
-            files=files,
+            f"{self.base_url}/api/ext/documents/upload",
+            headers=self._headers(install_id),
+            files={"file": (file_name, file_content)},
             data=data,
-            timeout=upload_timeout,
+            timeout=max(self.timeout, 300),
         )
         response.raise_for_status()
-        try:
-            return response.json()
-        except ValueError:
-            raise RuntimeError(
-                f"Non-JSON response from upload API ({response.status_code}): "
-                f"{response.text[:200]}"
-            )
+        return _json(response)
 
     def get_document(
         self,
@@ -487,9 +463,6 @@ class AskDianaClient:
         """
         return self._request("DELETE", f"/documents/{document_id}", install_id)
 
-    # ------------------------------------------------------------------ #
-    # Chats (extended)                                                      #
-    # ------------------------------------------------------------------ #
 
     def create_chat(
         self,
@@ -579,9 +552,6 @@ class AskDianaClient:
             json_body={"message": message},
         )
 
-    # ------------------------------------------------------------------ #
-    # Install & Config helpers                                              #
-    # ------------------------------------------------------------------ #
 
     def get_config(
         self,
@@ -617,9 +587,6 @@ class AskDianaClient:
         info = self.get_install_info(install_id)
         return info.get("install", {}).get("scopes_granted", [])
 
-    # ------------------------------------------------------------------ #
-    # Extension Data Storage                                               #
-    # ------------------------------------------------------------------ #
 
     def get_data(
         self,
@@ -721,9 +688,6 @@ class AskDianaClient:
         """
         return self._request("GET", f"/data/{namespace}", install_id, params=_scope(scope))
 
-    # ------------------------------------------------------------------ #
-    # Extension Schema Management                                          #
-    # ------------------------------------------------------------------ #
 
     def register_schema(
         self,

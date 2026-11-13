@@ -11,44 +11,31 @@ Run:
     askdiana dev --port 5005
 """
 
-import os
 import logging
+import os
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
-from flask import request, jsonify
-from askdiana import ExtensionApp
-
+import requests
+from dotenv import load_dotenv
+from flask import jsonify, request
 from onedrive_service import OneDriveService
 
+from askdiana import ExtensionApp
+
+load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-# --- App setup ---
 app = ExtensionApp(__name__, auto_discover=False)
-
-# --- Service ---
 onedrive_svc = OneDriveService(app.client)
-
-# Register all connector routes (/api/auth/*, /api/files, /api/sync)
 onedrive_svc.register_routes(app)
 
-
-# ================================================================
-# Webhook Handlers
-# ================================================================
 
 @app.flask.route("/webhooks/install", methods=["POST"])
 def on_install():
     """Handle extension.installed."""
     app.verify_request()
-    body = request.get_json()
-    install_id = body["data"]["install_id"]
-    logger.info(f"Extension installed: {install_id}")
+    install_id = request.get_json()["data"]["install_id"]
+    logger.info("Extension installed: %s", install_id)
     return jsonify({"ok": True}), 200
 
 
@@ -56,14 +43,13 @@ def on_install():
 def on_uninstall():
     """Handle extension.uninstalled — clean up stored tokens."""
     app.verify_request()
-    body = request.get_json()
-    install_id = body.get("data", {}).get("install_id")
+    install_id = request.get_json().get("data", {}).get("install_id")
     if install_id:
         try:
             onedrive_svc.disconnect(install_id)
-        except Exception as e:
-            logger.warning(f"Failed to clean up tokens on uninstall: {e}")
-        logger.info(f"Extension uninstalled: {install_id}")
+        except (requests.RequestException, RuntimeError) as e:
+            logger.warning("Failed to clean up tokens on uninstall: %s", e)
+        logger.info("Extension uninstalled: %s", install_id)
     return jsonify({"ok": True}), 200
 
 
@@ -71,11 +57,9 @@ def on_uninstall():
 def on_event():
     """Handle general events."""
     app.verify_request()
-    body = request.get_json()
-    logger.info(f"Event: {body.get('event')}")
+    logger.info("Event: %s", request.get_json().get("event"))
     return jsonify({"ok": True}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5005))
-    app.run(port=port, debug=True)
+    app.run(port=int(os.environ.get("PORT", 5005)), debug=True)

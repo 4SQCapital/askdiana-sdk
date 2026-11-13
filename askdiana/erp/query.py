@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any
 
 from . import constants as C
-from .mapping import date_token
+from .dates import date_token
 
 _OPS: dict[str, Callable[[Any, Any], bool]] = {
     C.OP_EQ: lambda a, b: a == b,
@@ -105,7 +105,6 @@ def rank_rows(rows: Sequence[dict], *, label_field: str, value_field: str,
     return [(str(r.get(label_field)), float(r[value_field])) for r in ranked]
 
 
-# ---------------------------------------------------------------- formatting
 
 def format_value(value: float | None, fmt: str, *, symbol: str, decimals: int) -> str:
     if value is None:
@@ -135,7 +134,6 @@ def format_cell(value: Any, field_type: str, *, symbol: str, decimals: int) -> A
     return f"{value:,.2f}" if isinstance(value, float) else f"{value:,}"
 
 
-# ---------------------------------------------------------------- tables
 
 @dataclass(frozen=True)
 class Table:

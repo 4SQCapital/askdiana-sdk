@@ -9,8 +9,15 @@ from askdiana.erp.connection import connect_options, deployment_groups
 from askdiana.erp.errors import ErpError
 from askdiana.erp.extension import connection_blueprint
 from askdiana.erp.pack import _parse_pack
-from tests.erp.test_credentials import (API_KEY, AUTH_YAML, INSTALL_ID, REDIRECT_URI, ConnectorTestBase, make_pack,
-                                       raw_pack)
+from tests.erp.test_credentials import (
+    API_KEY,
+    AUTH_YAML,
+    INSTALL_ID,
+    REDIRECT_URI,
+    ConnectorTestBase,
+    make_pack,
+    raw_pack,
+)
 
 # A cloud account (no address to type) next to the self-hosted methods of AUTH_YAML
 CLOUD_KEY_YAML = """
@@ -91,8 +98,8 @@ class TestConnectPageGroups(ConnectorTestBase):
         self.connector.pack = pack
         app = Flask("ext")
         app.register_blueprint(connect_blueprint(pack, self.connector))
-        return app.test_client().get(C.CONNECT_PAGE_PATH,
-                                     query_string={"install_id": INSTALL_ID, "nonce": self.nonce()}).get_data(as_text=True)
+        query = {"install_id": INSTALL_ID, "nonce": self.nonce()}
+        return app.test_client().get(C.CONNECT_PAGE_PATH, query_string=query).get_data(as_text=True)
 
     def test_saas_and_on_prem_cards_when_both_exist(self):
         auth = {**yaml.safe_load(AUTH_YAML), "token": yaml.safe_load(CLOUD_KEY_YAML)["token"]}

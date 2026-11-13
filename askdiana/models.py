@@ -24,18 +24,14 @@ Usage::
     UserSettings.setup(client, install_id, version="1.0.0")
 """
 
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 if TYPE_CHECKING:
     from .client import AskDianaClient
 
-# Registry of declared table names → model class (process-scoped, for duplicate detection)
+# Table name -> model class, to reject two models declaring the same table.
 _REGISTERED_TABLENAMES: Dict[str, type] = {}
 
-
-# ------------------------------------------------------------------ #
-# Field classes                                                        #
-# ------------------------------------------------------------------ #
 
 
 class Field:
@@ -133,10 +129,6 @@ class JsonField(Field):
     field_type = "json"
 
 
-# ------------------------------------------------------------------ #
-# Model metaclass & base class                                         #
-# ------------------------------------------------------------------ #
-
 
 class ExtModelMeta(type):
     """Metaclass that collects Field descriptors from the class body.
@@ -154,23 +146,13 @@ class ExtModelMeta(type):
     ) -> "ExtModelMeta":
         cls = super().__new__(mcs, name, bases, namespace)
 
-        # Collect inherited fields from parent classes (furthest ancestor first)
-        inherited: Dict[str, Field] = {}
+        fields: Dict[str, Field] = {}
         for base in reversed(cls.__mro__):
-            if base is object:
-                continue
             for attr_name, attr_value in vars(base).items():
                 if isinstance(attr_value, Field):
-                    inherited[attr_name] = attr_value
+                    fields[attr_name] = attr_value
+        cls._fields = list(fields.values())  # type: ignore[attr-defined]
 
-        # Override / add fields defined in this class body
-        for attr_name, attr_value in namespace.items():
-            if isinstance(attr_value, Field):
-                inherited[attr_name] = attr_value
-
-        cls._fields = list(inherited.values())  # type: ignore[attr-defined]
-
-        # Detect duplicate __tablename__ across model classes
         tablename = namespace.get("__tablename__", "")
         if tablename and tablename.startswith("ext_"):
             existing = _REGISTERED_TABLENAMES.get(tablename)
@@ -292,10 +274,6 @@ class ExtModel(metaclass=ExtModelMeta):
         cls.register(client, install_id, version)
         return cls.apply(client, install_id)
 
-
-# ------------------------------------------------------------------ #
-# Utility                                                              #
-# ------------------------------------------------------------------ #
 
 
 def register_all_models(

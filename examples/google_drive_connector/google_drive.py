@@ -5,9 +5,16 @@ Provides functions for OAuth flow, file listing, and file downloading
 from Google Drive using user-authorized access tokens.
 """
 
-import requests
-from typing import Optional, Tuple, Dict, Any
+import logging
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+_API_TIMEOUT = 30
+_DOWNLOAD_TIMEOUT = 300
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -31,10 +38,6 @@ SUPPORTED_MIME_TYPES = [
 ]
 
 
-# ------------------------------------------------------------------ #
-# OAuth helpers                                                        #
-# ------------------------------------------------------------------ #
-
 def build_auth_url(client_id: str, redirect_uri: str, state: str = "") -> str:
     """Build the Google OAuth2 authorization URL."""
     params = {
@@ -57,9 +60,7 @@ def exchange_code(
     redirect_uri: str,
 ) -> Dict[str, Any]:
     """Exchange an authorization code for access + refresh tokens."""
-    import logging as _log
-    _logger = _log.getLogger(__name__)
-    _logger.info(
+    logger.info(
         "exchange_code: redirect_uri=%s client_id=%s...%s",
         redirect_uri, client_id[:8] if client_id else "EMPTY",
         client_id[-4:] if client_id else "",
@@ -70,9 +71,9 @@ def exchange_code(
         "client_secret": client_secret,
         "redirect_uri": redirect_uri,
         "grant_type": "authorization_code",
-    })
+    }, timeout=_API_TIMEOUT)
     if resp.status_code != 200:
-        _logger.error(
+        logger.error(
             "Google token exchange failed: status=%d body=%s",
             resp.status_code, resp.text[:500],
         )
@@ -91,7 +92,7 @@ def refresh_access_token(
         "client_id": client_id,
         "client_secret": client_secret,
         "grant_type": "refresh_token",
-    })
+    }, timeout=_API_TIMEOUT)
     resp.raise_for_status()
     return resp.json()
 
@@ -101,6 +102,7 @@ def get_user_info(access_token: str) -> Dict[str, Any]:
     resp = requests.get(
         GOOGLE_USERINFO_URL,
         headers={"Authorization": f"Bearer {access_token}"},
+        timeout=_API_TIMEOUT,
     )
     resp.raise_for_status()
     return resp.json()
@@ -109,15 +111,11 @@ def get_user_info(access_token: str) -> Dict[str, Any]:
 def revoke_token(token: str) -> bool:
     """Revoke an access or refresh token."""
     try:
-        resp = requests.post(GOOGLE_REVOKE_URL, params={"token": token})
+        resp = requests.post(GOOGLE_REVOKE_URL, params={"token": token}, timeout=_API_TIMEOUT)
         return resp.status_code == 200
-    except Exception:
+    except requests.RequestException:
         return False
 
-
-# ------------------------------------------------------------------ #
-# Drive file operations                                                #
-# ------------------------------------------------------------------ #
 
 def list_files(
     access_token: str,
@@ -147,6 +145,7 @@ def list_files(
         GOOGLE_DRIVE_FILES_URL,
         params=params,
         headers={"Authorization": f"Bearer {access_token}"},
+        timeout=_API_TIMEOUT,
     )
     response.raise_for_status()
     return response.json()
@@ -156,20 +155,20 @@ def download_file(access_token: str, file_id: str) -> Tuple[bytes, str, str]:
     """Download a file from Google Drive using an access token."""
     headers = {"Authorization": f"Bearer {access_token}"}
 
-    # Get metadata
     meta_resp = requests.get(
         f"{GOOGLE_DRIVE_FILES_URL}/{file_id}",
         params={"fields": "name,mimeType,size"},
         headers=headers,
+        timeout=_API_TIMEOUT,
     )
     meta_resp.raise_for_status()
     metadata = meta_resp.json()
 
-    # Download content
     content_resp = requests.get(
         f"{GOOGLE_DRIVE_FILES_URL}/{file_id}",
         params={"alt": "media"},
         headers=headers,
+        timeout=_DOWNLOAD_TIMEOUT,
     )
     content_resp.raise_for_status()
 

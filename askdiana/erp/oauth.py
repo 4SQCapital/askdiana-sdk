@@ -25,8 +25,7 @@ class OAuth2Flow:
     def __init__(self, spec: OAuthSpec, label: str):
         self.spec = spec
         self._label = label
-    
-    # ------------------------------------------------------------ sign-in
+
 
     def auth_url(self, install_id: str, redirect_uri: str) -> str:
         params = {
@@ -46,15 +45,16 @@ class OAuth2Flow:
         record.update({k: v for k, v in self._setting_values().items() if not record.get(k)})
         missing = [key for key in placeholders(self.spec.api_base_suffix) if not record.get(key)]
         if missing:
-            raise ErpError(ErpError.NOT_CONNECTED,
-                           f"{self._label} did not say which company was authorised ({', '.join(missing)}). Sign in again.")
+            raise ErpError(
+                ErpError.NOT_CONNECTED,
+                f"{self._label} did not say which company was authorised ({', '.join(missing)}). Sign in again.",
+            )
         if self.spec.tenant:
             record.update(self._discover_tenant(record))
         record[C.TOKEN_ACCOUNT_LABEL] = self._account_label(record) or record.get(C.TOKEN_TENANT_NAME)
         return record
 
-    # ------------------------------------------------------------ using a stored record
-    
+
     @staticmethod
     def is_connected(record: Mapping[str, Any]) -> bool:
         return bool(record.get(C.TOKEN_ACCESS))
@@ -101,7 +101,6 @@ class OAuth2Flow:
         except requests.RequestException as exc:
             logger.warning("%s token revoke failed: %s", self._label, exc)
 
-    # ------------------------------------------------------------ internals
 
     def _api_base(self, record: Mapping[str, Any]) -> str:
         base = (record.get(self.spec.api_base_field) or self._default_api_base()).rstrip("/")
@@ -141,13 +140,13 @@ class OAuth2Flow:
 
     def _auth_header(self, access_token: str) -> dict[str, str]:
         return {"Authorization": self.spec.token_header.format(token=access_token)}
-    
+
     def _api_headers(self, record: Mapping[str, Any]) -> dict[str, str]:
         headers = {**self.spec.headers, **self._auth_header(record[C.TOKEN_ACCESS])}
         if self.spec.tenant and self.spec.tenant.header and record.get(C.TOKEN_TENANT_ID):
             headers[self.spec.tenant.header] = record[C.TOKEN_TENANT_ID]
         return headers
-    
+
     def _discover_tenant(self, record: Mapping[str, Any]) -> dict[str, Any]:
         tenant = self.spec.tenant
         params = {}
@@ -185,7 +184,7 @@ class OAuth2Flow:
     def _default_server(self) -> str:
         override = env_str(self.spec.auth_server_env) if self.spec.auth_server_env else ""
         return (override or self.spec.auth_server_default).rstrip("/")
-    
+
     def _authorize_server(self) -> str:
         override = env_str(self.spec.authorize_server_env) if self.spec.authorize_server_env else ""
         return (override or self.spec.authorize_server_default or self._default_server()).rstrip("/")

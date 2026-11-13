@@ -16,7 +16,7 @@ class Session:
     headers: Mapping[str, str] = field(default_factory=dict)
     params: Mapping[str, str] = field(default_factory=dict)
     cookies: Mapping[str, str] = field(default_factory=dict)
-    
+
     def get(self, path: str, params: Mapping[str, Any] | None = None) -> requests.Response:
         return self.send("GET", path, params)
 

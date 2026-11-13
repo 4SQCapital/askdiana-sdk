@@ -50,7 +50,11 @@ class DirectTransport:
             return
         label = self._pack.label
         if status == C.HTTP_UNAUTHORIZED:
-            raise ErpError(ErpError.UNAUTHORIZED, f"{label} rejected the saved login. Reconnect your account.", vendor_status=status)
+            raise ErpError(
+                ErpError.UNAUTHORIZED,
+                f"{label} rejected the saved login. Reconnect your account.",
+                vendor_status=status,
+            )
         if status == C.HTTP_TOO_MANY_REQUESTS:
             raise ErpError(ErpError.RATE_LIMITED, f"{label} API limit reached. Try again later.", vendor_status=status)
         raise ErpError(ErpError.VENDOR, f"{label} returned HTTP {status}: {response.text[:C.ERROR_BODY_PREVIEW_CHARS]}",

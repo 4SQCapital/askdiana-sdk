@@ -1,5 +1,5 @@
 """
-CLI tool for Ask DIANA extensions.
+Command-line tool for Ask DIANA extensions.
 
 Usage::
 
@@ -11,58 +11,58 @@ Usage::
     askdiana db validate
     askdiana db schema
     askdiana db push --install-id <id> --version 1.0.0
+    askdiana package
     askdiana deploy
 """
 
 import argparse
+import contextlib
+import glob
 import json
 import os
 import re
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
+import threading
+import time
+import zipfile
+from typing import List, NoReturn, Optional, Tuple
 
-# ------------------------------------------------------------------ #
-# Project config (.askdiana.json)                                      #
-# ------------------------------------------------------------------ #
+import requests
+import urllib3
+import websocket
+from dotenv import load_dotenv
+
+from .client import AskDianaClient
+from .discovery import discover_models
 
 _CONFIG_FILE = ".askdiana.json"
+_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+_FALSEY = ("false", "0", "no")
+_PACKAGE_MANAGERS = ("npm", "pnpm", "yarn", "bun")
+_REQUIRED_PROJECT_FILES = ("app.py", "requirements.txt", "manifest.json")
+_RELAY_TIMEOUT = 600  # Matches CHAT_RESPOND_TIMEOUT and INVOKE_TIMEOUT on the platform.
 
-
-def _load_project_config() -> dict:
-    """Load .askdiana.json from the current directory. Returns empty dict if missing."""
-    config_path = os.path.join(os.getcwd(), _CONFIG_FILE)
-    if not os.path.exists(config_path):
-        return {}
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def _save_project_config(config: dict):
-    """Write .askdiana.json to the current directory."""
-    config_path = os.path.join(os.getcwd(), _CONFIG_FILE)
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-        f.write("\n")
-
-# ------------------------------------------------------------------ #
-# Templates                                                            #
-# ------------------------------------------------------------------ #
+ERP_TEMPLATE_DIR = os.path.join(_DATA_DIR, "erp_template")
+ERP_DEFAULT_COLOR = "#3b82f6"
+ERP_DOTFILE_PREFIX = "dot."
 
 APP_TEMPLATE = '''"""
 {name} -- Ask DIANA Extension.
 """
 
-import os
 import logging
+import os
 
 from dotenv import load_dotenv
-load_dotenv()
+from flask import jsonify, request
 
 from askdiana import ExtensionApp
 
+load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
 app = ExtensionApp(__name__)
@@ -70,86 +70,69 @@ app = ExtensionApp(__name__)
 
 @app.flask.route("/webhooks/install", methods=["POST"])
 def on_install():
-    from flask import request, jsonify
     app.verify_request()
-
-    body = request.get_json()
-    install_id = body["data"]["install_id"]
-
-    # Register and apply all discovered models
+    install_id = request.get_json()["data"]["install_id"]
     app.setup_models(install_id, version="1.0.0")
-
     return jsonify({{"ok": True}}), 200
 
 
 @app.flask.route("/webhooks/uninstall", methods=["POST"])
 def on_uninstall():
-    from flask import request, jsonify
     app.verify_request()
     return jsonify({{"ok": True}}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(port=port, debug=True)
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=True)
 '''
 
 APP_TEMPLATE_REACT = '''"""
 {name} -- Ask DIANA Extension.
 """
 
-import os
 import logging
+import os
 
 from dotenv import load_dotenv
-load_dotenv()
+from flask import jsonify, request, send_from_directory
 
-from flask import send_from_directory
 from askdiana import ExtensionApp
 
+load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
 app = ExtensionApp(__name__)
 
-_VIEWS_STATIC = os.path.join(os.path.dirname(__file__), "static")
+VIEWS_STATIC = os.path.join(os.path.dirname(__file__), "static")
 
 
 @app.flask.route("/ui", strict_slashes=False)
 def extension_ui():
-    return send_from_directory(_VIEWS_STATIC, "index.html")
+    return send_from_directory(VIEWS_STATIC, "index.html")
 
 
 @app.flask.route("/ui/<path:filename>")
 def extension_ui_assets(filename):
-    return send_from_directory(_VIEWS_STATIC, filename)
+    return send_from_directory(VIEWS_STATIC, filename)
 
 
 @app.flask.route("/webhooks/install", methods=["POST"])
 def on_install():
-    from flask import request, jsonify
     app.verify_request()
-
-    body = request.get_json()
-    install_id = body["data"]["install_id"]
-
-    # Register and apply all discovered models
+    install_id = request.get_json()["data"]["install_id"]
     app.setup_models(install_id, version="1.0.0")
-
     return jsonify({{"ok": True}}), 200
 
 
 @app.flask.route("/webhooks/uninstall", methods=["POST"])
 def on_uninstall():
-    from flask import request, jsonify
     app.verify_request()
     return jsonify({{"ok": True}}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(port=port, debug=True)
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=True)
 '''
-
 
 MANIFEST_TEMPLATE_SCHEMA = """{
   "name": "%(name)s",
@@ -333,10 +316,7 @@ function Root() {{
   const [init, setInit] = React.useState<InitData | null>(null);
   React.useEffect(() => {{
     bridge.ready((data) => {{ applyTheme(data.theme); setInit(data); }});
-    // Inline-embedded views (chat response) and the side panel (open/app)
-    // must drive the host iframe's height themselves so it shrinks/grows
-    // with content instead of stretching to a fixed panel height. Only the
-    // settings dialog keeps the host-fixed-height + internal-scroll behavior.
+    // Inline views size the host iframe to their content; the settings dialog keeps a fixed height.
     const stopResize =
       view === "response" || view === "open" || view === "app"
         ? bridge.autoResize()
@@ -375,10 +355,7 @@ VIEWS_RESPONSE_TSX = '''import React from "react";
 import {{ Response, type InitData }} from "askdiana-ui";
 
 export default function {component}Response({{ init }}: {{ init: InitData; installId: string }}) {{
-  // The host passes the persisted chat reply in init.params:
-  //   blocks     — parsed rich_response blocks (if the reply was one)
-  //   content    — the raw reply string (always present)
-  //   message_id — the chat message id
+  // init.params from the host: blocks (parsed rich_response, if any), content (raw reply), message_id.
   const serverBlocks = init.params?.blocks as any[] | undefined;
   if (serverBlocks) return <Response blocks={{serverBlocks}} />;
   const content = init.params?.content as string | undefined;
@@ -422,10 +399,8 @@ VIEWS_TAILWIND_CSS = """@tailwind base;
 }
 """
 
-
 GITIGNORE_DEFAULT = ".env\n.askdiana.json\n__pycache__/\n*.pyc\n.venv/\n"
 GITIGNORE_REACT = GITIGNORE_DEFAULT + "node_modules/\nstatic/\naskdiana-ui-*.tgz\n"
-
 
 ENV_TEMPLATE = """ASKDIANA_API_KEY=askd_your_key_here
 """
@@ -443,7 +418,7 @@ MODEL_TEMPLATE = '''"""
 {class_name} model.
 """
 
-from askdiana import ExtModel, StringField, IntegerField, DateTimeField
+from askdiana import DateTimeField, ExtModel, StringField
 
 
 class {class_name}(ExtModel):
@@ -465,15 +440,14 @@ from askdiana import ExtensionService
 
 class {class_name}Service(ExtensionService):
     """TODO: implement business logic."""
-
-    pass
 '''
 
 CONTROLLER_TEMPLATE = '''"""
 {name} controller -- Flask Blueprint with routes.
 """
 
-from flask import Blueprint, request, jsonify, g
+from flask import Blueprint, jsonify
+
 from askdiana.controller import install_id_required
 
 {bp_var} = Blueprint("{name}", __name__)
@@ -486,19 +460,109 @@ def list_{name}():
     return jsonify({{"success": True, "{name}": []}}), 200
 '''
 
+# Mirrors the backend's extensions_schema_validator.py.
+_ALLOWED_COLUMN_TYPES = {"string", "text", "integer", "float", "boolean", "datetime", "date", "json"}
+_RESERVED_TABLE_NAMES = {"extension_data", "extension_storage", "extension_schema_registry", "alembic_version"}
+_MAX_TABLE_NAME_LENGTH = 64
+_MAX_COLUMNS_PER_TABLE = 50
 
-# ------------------------------------------------------------------ #
-# Commands                                                             #
-# ------------------------------------------------------------------ #
+_PACKAGE_EXCLUDES = {
+    ".env", ".env.local", ".env.production", ".env.development",
+    ".askdiana.json",
+    "__pycache__", ".git", ".venv", "venv", "env",
+    "node_modules", ".mypy_cache", ".pytest_cache",
+    ".DS_Store", "Thumbs.db",
+}
+
+
+def _fail(message: str) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _load_env() -> None:
+    load_dotenv(dotenv_path=os.path.join(os.getcwd(), ".env"), override=True)
+
+
+def _load_project_config() -> dict:
+    try:
+        with open(os.path.join(os.getcwd(), _CONFIG_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _verify_ssl(config: dict) -> bool:
+    from_env = os.environ.get("ASKDIANA_VERIFY_SSL", "").lower()
+    from_config = str(config.get("verify_ssl", "")).lower()
+    return from_env not in _FALSEY and from_config not in _FALSEY
+
+
+def _json_body(response: requests.Response) -> dict:
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_manifest(project_dir: str) -> dict:
+    try:
+        with open(os.path.join(project_dir, "manifest.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        _fail(f"could not read manifest.json: {e}")
+
+
+def _ui_tarballs() -> List[str]:
+    return sorted(glob.glob(os.path.join(_DATA_DIR, "askdiana-ui-*.tgz")))
+
+
+def _write(path: str, content: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _to_class_name(name: str) -> str:
+    """'task_tracker' -> 'TaskTracker'."""
+    return "".join(word.capitalize() for word in name.replace("-", "_").split("_"))
+
+
+def _to_component_name(name: str) -> str:
+    """A valid JS/TS identifier: 'my-test-ext' -> 'MyTestExt', 'CuraAI kpi' -> 'CuraAIKpi', '2fa' -> 'Ext2fa'."""
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
+    ident = "".join(p[:1].upper() + p[1:] for p in parts)
+    if not ident or ident[0].isdigit():
+        ident = f"Ext{ident}"
+    return ident
 
 
 def _detect_package_manager() -> str:
-    """Return the first package manager found on PATH: pnpm > yarn > bun > npm."""
-    import shutil
+    """The first of pnpm, yarn, bun, npm found on PATH."""
     for pm in ("pnpm", "yarn", "bun", "npm"):
         if shutil.which(pm):
             return pm
     return "npm"
+
+
+def _ask_ui_mode() -> str:
+    try:
+        answer = input("Add React UI components? (recommended for rich settings/open views) [y/N]: ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    return "react" if answer.strip().lower() in ("y", "yes") else "schema"
+
+
+def _ask_package_manager() -> str:
+    detected = _detect_package_manager()
+    choices = {str(i): pm for i, pm in enumerate(_PACKAGE_MANAGERS, 1)}
+    default = str(_PACKAGE_MANAGERS.index(detected) + 1)
+    print("Which package manager?  1) npm  2) pnpm  3) yarn  4) bun")
+    try:
+        raw = input(f"Choice [{default}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        raw = ""
+    return choices.get(raw, detected)
 
 
 def cmd_init(args):
@@ -506,105 +570,70 @@ def cmd_init(args):
     name = args.name
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     base = os.path.join(os.getcwd(), name)
-    ui_mode = args.ui  # "schema" | "react" | None (interactive)
 
     if os.path.exists(base):
-        print(f"Error: directory '{name}' already exists.", file=sys.stderr)
-        sys.exit(1)
-    
+        _fail(f"directory '{name}' already exists.")
+
     if args.erp:
         _init_erp(base, name, slug, args.color)
         return
 
-    # Interactive prompts when --ui flag is omitted
-    pm_choice = None
-    if ui_mode is None:
-        try:
-            answer = input(
-                "Add React UI components? "
-                "(recommended for rich settings/open views) [y/N]: "
-            ).strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            answer = ""
-        ui_mode = "react" if answer in ("y", "yes") else "schema"
-
-    if ui_mode == "react" and args.ui is None:
-        detected = _detect_package_manager()
-        print(f"Which package manager?  1) npm  2) pnpm  3) yarn  4) bun")
-        pm_map = {"1": "npm", "2": "pnpm", "3": "yarn", "4": "bun", "": detected}
-        try:
-            raw = input(f"Choice [{['1','2','3','4'][['npm','pnpm','yarn','bun'].index(detected)]}]: ").strip()
-        except (EOFError, KeyboardInterrupt, ValueError):
-            raw = ""
-        pm_choice = pm_map.get(raw, detected)
+    ui_mode = args.ui or _ask_ui_mode()
+    package_manager = _ask_package_manager() if ui_mode == "react" and args.ui is None else None
+    react = ui_mode == "react"
 
     os.makedirs(base, exist_ok=True)
-
-    # `init` writes files only. Folders (models/, services/, controllers/) are
-    # created lazily the first time you run `askdiana scaffold ...`, so a fresh
-    # project starts minimal instead of carrying empty package directories
-    app_template = APP_TEMPLATE_REACT if ui_mode == "react" else APP_TEMPLATE
-    manifest_template = MANIFEST_TEMPLATE_REACT if ui_mode == "react" else MANIFEST_TEMPLATE_SCHEMA
-
-    _write(os.path.join(base, "app.py"), app_template.format(name=name))
+    _write(os.path.join(base, "app.py"), (APP_TEMPLATE_REACT if react else APP_TEMPLATE).format(name=name))
+    manifest_template = MANIFEST_TEMPLATE_REACT if react else MANIFEST_TEMPLATE_SCHEMA
     _write(os.path.join(base, "manifest.json"), manifest_template % {"name": name, "slug": slug})
     _write(os.path.join(base, ".env.example"), ENV_TEMPLATE)
     _write(os.path.join(base, "requirements.txt"), "askdiana\nflask\npython-dotenv\nrequests\n")
-    _write(os.path.join(base, ".gitignore"), GITIGNORE_REACT if ui_mode == "react" else GITIGNORE_DEFAULT)
-    _write(os.path.join(base, ".askdiana.json"), json.dumps({
-        "platform_url": "https://app.askdiana.ai",
-    }, indent=2) + "\n")
+    _write(os.path.join(base, ".gitignore"), GITIGNORE_REACT if react else GITIGNORE_DEFAULT)
+    _write(os.path.join(base, _CONFIG_FILE), json.dumps({"platform_url": "https://app.askdiana.ai"}, indent=2) + "\n")
 
-    if ui_mode == "react":
+    if react:
         _scaffold_react_views(base, name, slug)
 
     print(f"\nCreated extension project: {name}/  (ui: {ui_mode})")
     print(f"  cd {name}")
-    print(f"  pip install askdiana[app]")
-    print(f"  # Edit .askdiana.json with your platform URL")
-    print(f"  # Edit .env with your ASKDIANA_API_KEY")
-    print(f"  # Add code: askdiana scaffold model|service|controller <name>")
-    if ui_mode == "react":
-        if pm_choice:
-            # Auto-install Node dependencies
-            print(f"\nInstalling Node dependencies with {pm_choice}...")
-            result = subprocess.run([pm_choice, "install"], cwd=base)
-            if result.returncode == 0:
-                print(f"  Done — run `cd {name} && {pm_choice} run build` to build the UI.")
-            else:
-                print(
-                    f"  Note: {pm_choice} install failed — run it manually: "
-                    f"cd {name} && {pm_choice} install && {pm_choice} run build",
-                    file=sys.stderr,
-                )
+    print("  pip install askdiana[app]")
+    print("  # Edit .askdiana.json with your platform URL")
+    print("  # Edit .env with your ASKDIANA_API_KEY")
+    print("  # Add code: askdiana scaffold model|service|controller <name>")
+    if react:
+        if package_manager:
+            _install_node_dependencies(base, name, package_manager)
         else:
-            print(f"  # Build the UI: npm install && npm run build")
-        print(f"  # (settings_form in manifest.json is not used in react mode —")
-        print(f"  #  customize views/app.tsx / views/response.tsx instead)")
+            print("  # Build the UI: npm install && npm run build")
+        print("  # (settings_form in manifest.json is not used in react mode —")
+        print("  #  customize views/app.tsx / views/response.tsx instead)")
     else:
-        print(f"  # Customize manifest.json's \"ui.settings_form.fields\" — the host")
-        print(f"  #  renders the settings form for you, no frontend code needed")
-    print(f"  askdiana dev --port 5000")
+        print('  # Customize manifest.json\'s "ui.settings_form.fields" — the host')
+        print("  #  renders the settings form for you, no frontend code needed")
+    print("  askdiana dev --port 5000")
 
 
-ERP_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "data", "erp_template")
-ERP_DEFAULT_COLOR = "#3b82f6"
-ERP_DOTFILE_PREFIX = "dot."
+def _install_node_dependencies(base: str, name: str, package_manager: str) -> None:
+    print(f"\nInstalling Node dependencies with {package_manager}...")
+    result = subprocess.run([package_manager, "install"], cwd=base, check=False)
+    if result.returncode == 0:
+        print(f"  Done — run `cd {name} && {package_manager} run build` to build the UI.")
+    else:
+        print(
+            f"  Note: {package_manager} install failed — run it manually: "
+            f"cd {name} && {package_manager} install && {package_manager} run build",
+            file=sys.stderr,
+        )
 
 
-def _init_erp(base: str, name: str, slug: str, color: "str | None"):
+def _init_erp(base: str, name: str, slug: str, color: Optional[str]) -> None:
     """Create an ERP connector project on the askdiana.erp kit from data/erp_template."""
-    import glob
-    import shutil
-
     color = color or ERP_DEFAULT_COLOR
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-        print(f"Error: --color must look like #13B5EA (got {color!r}).", file=sys.stderr)
-        sys.exit(1)
-    tarballs = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "data", "askdiana-ui-*.tgz")))
+        _fail(f"--color must look like #13B5EA (got {color!r}).")
+    tarballs = _ui_tarballs()
     if not tarballs:
-        print("Error: no askdiana-ui tarball bundled with the SDK.", file=sys.stderr)
-        sys.exit(1)
+        _fail("no askdiana-ui tarball bundled with the SDK.")
     values = {
         "__NAME__": name,
         "__SLUG__": slug,
@@ -622,8 +651,7 @@ def _init_erp(base: str, name: str, slug: str, color: "str | None"):
     for src in sorted(glob.glob(os.path.join(ERP_TEMPLATE_DIR, "**", "*"), recursive=True)):
         if os.path.isdir(src) or "__pycache__" in src:
             continue
-        rel = os.path.relpath(src, ERP_TEMPLATE_DIR)
-        head, tail = os.path.split(rel)
+        head, tail = os.path.split(os.path.relpath(src, ERP_TEMPLATE_DIR))
         if tail.startswith(ERP_DOTFILE_PREFIX):
             tail = "." + tail[len(ERP_DOTFILE_PREFIX):]
         dest = os.path.join(base, fill(os.path.join(head, tail)))
@@ -633,335 +661,249 @@ def _init_erp(base: str, name: str, slug: str, color: "str | None"):
         with open(dest, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
     shutil.copy2(tarballs[-1], os.path.join(base, values["__TGZ__"]))
-    _write(os.path.join(base, ".askdiana.json"), json.dumps({"platform_url": "https://app.askdiana.ai"}, indent=2) + "\n")
+    _write(os.path.join(base, _CONFIG_FILE), json.dumps({"platform_url": "https://app.askdiana.ai"}, indent=2) + "\n")
 
     print(f"\nCreated ERP connector project: {name}/")
     print(f"  cd {name}")
-    print(f"  pip install askdiana[app]")
-    print(f"  python -m unittest discover -s tests -t .     # the starter pack passes as-is")
+    print("  pip install askdiana[app]")
+    print("  python -m unittest discover -s tests -t .     # the starter pack passes as-is")
     print(f"  # Edit pack/{values['__PACK__']}.yaml and demo_data.py for your vendor")
-    print(f"  # Build the UI: pnpm install && pnpm build")
-    print(f"  askdiana dev --port 5000")
+    print("  # Build the UI: pnpm install && pnpm build")
+    print("  askdiana dev --port 5000")
 
 
-_RELAY_TIMEOUT = 600  # seconds — must match CHAT_RESPOND_TIMEOUT/INVOKE_TIMEOUT on backend
+def _forward_to_local(port: int, api_key: str, incoming: dict) -> Tuple[dict, int]:
+    """Send one relayed platform request to the local extension and return (body, status)."""
+    try:
+        response = requests.request(
+            method=incoming.get("method", "POST"),
+            url=f"http://localhost:{port}{incoming.get('path', '/api/chat')}",
+            json=incoming.get("body", {}),
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=_RELAY_TIMEOUT,
+        )
+        return response.json(), response.status_code
+    except (requests.RequestException, ValueError) as e:
+        return {"error": str(e)}, 502
 
 
-def _relay_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool):
-    """Background thread: long-poll the platform relay and forward requests to local Flask."""
-    import time
-    import requests as _req
-    
-    session = _req.Session()
+def _relay_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool) -> None:
+    """Long-poll the platform relay and forward each request to the local extension."""
+    session = requests.Session()
     session.verify = verify_ssl
-
-    poll_url = f"{platform_url.rstrip('/')}/api/ext/relay/poll"
-    respond_base = f"{platform_url.rstrip('/')}/api/ext/relay/respond"
-    local_base = f"http://localhost:{port}"
-    headers = {"X-API-Key": api_key}
+    session.headers["X-API-Key"] = api_key
+    poll_url = f"{platform_url}/api/ext/relay/poll"
+    respond_url = f"{platform_url}/api/ext/relay/respond"
 
     while True:
         try:
-            resp = session.get(
-                poll_url,
-                headers=headers,
-                params={"timeout": 30},
-                timeout=35,
-            )
-            if resp.status_code != 200:
+            response = session.get(poll_url, params={"timeout": 30}, timeout=35)
+            payload = _json_body(response)
+            if response.status_code != 200 or "request" not in payload:
                 time.sleep(2)
                 continue
-
-            incoming = resp.json().get("request")
-            if not incoming:
-                continue  # poll timed out with no request, loop immediately
-
-            request_id = incoming["request_id"]
-            method = incoming.get("method", "POST")
-            path = incoming.get("path", "/api/chat")
-            body = incoming.get("body", {})
-
-            try:
-                local_resp = _req.request(
-                    method=method,
-                    url=f"{local_base}{path}",
-                    json=body,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    timeout=_RELAY_TIMEOUT,
-                )
-                resp_body = local_resp.json()
-                status = local_resp.status_code
-            except Exception as e:
-                resp_body = {"error": str(e)}
-                status = 502
-
-            session.post(f"{respond_base}/{request_id}", json={"status": status, "body": resp_body}, headers=headers, timeout=10)
-
-        except Exception:
+            incoming = payload["request"]
+            if not isinstance(incoming, dict) or "request_id" not in incoming:
+                continue
+            body, status = _forward_to_local(port, api_key, incoming)
+            session.post(
+                f"{respond_url}/{incoming['request_id']}",
+                json={"status": status, "body": body},
+                timeout=10,
+            )
+        except requests.RequestException:
             time.sleep(2)
 
 
 def _relay_ws_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool) -> bool:
-    """Hold one WS connection open; forward pushed requests to local Flask, push
-    responses back. Returns False immediately if the initial connection fails, so
-    the caller can fall back to _relay_loop."""
-    import json as _json
-    import threading
-    import requests as _req
-    import websocket
+    """Forward requests pushed over a WebSocket to the local extension.
 
-    ws_scheme = "wss" if platform_url.startswith("https://") else "ws"
-    host = platform_url.split("://", 1)[1].rstrip("/")
-    ws_url = f"{ws_scheme}://{host}/api/ext/relay/ws"
-    local_base = f"http://localhost:{port}"
-
-    def on_message(ws, message):
-        try:
-            incoming = _json.loads(message)
-        except Exception:
-            return
-        if incoming.get("type") != "request":
-            return
-        request_id = incoming["request_id"]
-        try:
-            local_resp = _req.request(
-                method=incoming.get("method", "POST"),
-                url=f"{local_base}{incoming.get('path', '/api/chat')}",
-                json=incoming.get("body", {}),
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=_RELAY_TIMEOUT,
-            )
-            resp_body, status = local_resp.json(), local_resp.status_code
-        except Exception as e:
-            resp_body, status = {"error": str(e)}, 502
-        ws.send(_json.dumps({"type": "response", "request_id": request_id, "body": resp_body, "status": status}))
-
-    def on_error(ws, error):
-        print(f"  Relay WS error: {error}", file=sys.stderr)
-
+    Returns False if the first connection fails, so the caller can fall back to long-polling.
+    """
+    scheme, host = platform_url.split("://", 1)
+    ws_url = f"{'wss' if scheme == 'https' else 'ws'}://{host}/api/ext/relay/ws"
     connected = threading.Event()
 
     def on_open(ws):
         connected.set()
 
+    def on_message(ws, message):
+        try:
+            incoming = json.loads(message)
+        except ValueError:
+            return
+        if not isinstance(incoming, dict) or incoming.get("type") != "request":
+            return
+        body, status = _forward_to_local(port, api_key, incoming)
+        reply = {"type": "response", "request_id": incoming.get("request_id"), "body": body, "status": status}
+        ws.send(json.dumps(reply))
+
+    def on_error(ws, error):
+        print(f"  Relay WS error: {error}", file=sys.stderr)
+
     app = websocket.WebSocketApp(
-        ws_url, header=[f"X-API-Key: {api_key}"],
-        on_message=on_message, on_error=on_error, on_open=on_open,
+        ws_url,
+        header=[f"X-API-Key: {api_key}"],
+        on_open=on_open,
+        on_message=on_message,
+        on_error=on_error,
     )
-    t = threading.Thread(
-        target=app.run_forever,
-        kwargs={"sslopt": {"cert_reqs": 0} if not verify_ssl else None, "ping_interval": 25},
-        daemon=True,
-    )
-    t.start()
-    return connected.wait(timeout=5)  # False => caller falls back to HTTP relay
+    sslopt = None if verify_ssl else {"cert_reqs": ssl.CERT_NONE}
+    threading.Thread(target=app.run_forever, kwargs={"sslopt": sslopt, "ping_interval": 25}, daemon=True).start()
+    return connected.wait(timeout=5)
 
 
-def _start_relay(platform_url: str, api_key: str, port: int, verify_ssl: bool):
-    import threading
-
+def _start_relay(platform_url: str, api_key: str, port: int, verify_ssl: bool) -> None:
     try:
         if _relay_ws_loop(platform_url, api_key, port, verify_ssl):
             print("  Relay active (WebSocket) — requests will be forwarded to your local server.")
             return
-    except Exception as e:
+    except (ValueError, OSError, websocket.WebSocketException) as e:
         print(f"  WS relay unavailable ({e}), falling back to HTTP poll relay.", file=sys.stderr)
 
     print("  Relay active (HTTP poll) — requests from the platform will be forwarded to your local server.")
-    t = threading.Thread(target=_relay_loop, args=(platform_url, api_key, port, verify_ssl), daemon=True)
-    t.start()
+    threading.Thread(target=_relay_loop, args=(platform_url, api_key, port, verify_ssl), daemon=True).start()
 
 
 def _port_in_use(port: int) -> bool:
-    import socket
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.3)
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _next_free_port(start: int, tries: int = 50) -> "int | None":
+def _next_free_port(start: int, tries: int = 50) -> Optional[int]:
     return next((p for p in range(start + 1, start + 1 + tries) if not _port_in_use(p)), None)
 
 
-def cmd_dev(args):
-    """Start the extension in dev mode: register with platform + run Flask.
-
-    Only requires ASKDIANA_API_KEY in .env and platform_url in .askdiana.json.
-    The API key identifies the developer and extension — no extension_id or
-    version_id needed.
-    """
-    # Load .env first so PORT (and other vars) are available below.
-    env_path = os.path.join(os.getcwd(), ".env")
+def _read_dev_manifest() -> Optional[dict]:
+    path = os.path.join(os.getcwd(), "manifest.json")
+    if not os.path.exists(path):
+        return None
     try:
-        from dotenv import load_dotenv
-        load_dotenv(dotenv_path=env_path, override=True)
-    except ImportError:
-        pass
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"  Warning: could not read manifest.json: {e}", file=sys.stderr)
+        return None
 
-    # Port precedence: explicit --port flag > PORT in .env > 5000 default.
+
+def _warn_if_ui_not_built(manifest: Optional[dict]) -> None:
+    ui = (manifest or {}).get("ui")
+    if not isinstance(ui, dict) or ui.get("type") != "iframe":
+        return
+    cwd = os.getcwd()
+    built = (os.path.join(cwd, "views", "static", "index.html"), os.path.join(cwd, "static", "index.html"))
+    if not any(os.path.exists(path) for path in built):
+        print(
+            "  Note: static/index.html not found — run `npm run build` (or `pnpm run build`) before opening the UI.",
+            file=sys.stderr,
+        )
+
+
+def _register(platform_url: str, api_key: str, webhook_url: str, manifest: Optional[dict], verify_ssl: bool) -> bool:
+    payload = {"webhook_url": webhook_url}
+    if manifest:
+        payload["manifest"] = manifest
+    try:
+        response = requests.post(
+            f"{platform_url}/api/ext/register",
+            json=payload,
+            headers={"X-API-Key": api_key},
+            timeout=15,
+            verify=verify_ssl,
+        )
+    except requests.RequestException as e:
+        print(f"  Warning: could not reach platform: {e}", file=sys.stderr)
+        return False
+    if response.status_code != 200:
+        print(f"  Warning: registration failed ({response.status_code}): {response.text[:200]}", file=sys.stderr)
+        return False
+    print(f"  Registered! version_id={_json_body(response).get('version_id', 'unknown')}")
+    return True
+
+
+def cmd_dev(args):
+    """Register with the platform and run the extension locally.
+
+    Needs ASKDIANA_API_KEY in .env and platform_url in .askdiana.json; the API key identifies the extension.
+    """
+    _load_env()
+    config = _load_project_config()
     port = args.port if args.port is not None else int(os.environ.get("PORT", 5000))
 
-    # Load project config (only needs platform_url)
-    config = _load_project_config()
-
-    # Another extension already on this port: take the next free one. The relay
-    # finds this extension by its API key, so the port only matters locally.
-    # Not with --port or a tunnel (webhook_url), which point at a fixed port.
+    # The relay finds the extension by API key, so only an implicit port may move; --port and tunnels are fixed.
     if args.port is None and not config.get("webhook_url") and _port_in_use(port):
         free = _next_free_port(port)
         if free:
             print(f"Port {port} is in use (another extension?), using {free} instead.")
             port = free
-    platform_url = config.get("platform_url", "")
 
+    platform_url = config.get("platform_url", "").rstrip("/")
     api_key = os.environ.get("ASKDIANA_API_KEY", "")
-    # Check both env var and .askdiana.json for verify_ssl
-    verify_ssl_env = os.environ.get("ASKDIANA_VERIFY_SSL", "").lower()
-    verify_ssl_config = str(config.get("verify_ssl", "")).lower()
-    if verify_ssl_env in ("false", "0", "no") or verify_ssl_config in ("false", "0", "no"):
-        verify_ssl = False
-    else:
-        verify_ssl = True
+    verify_ssl = _verify_ssl(config)
 
     if not api_key:
-        print("Error: ASKDIANA_API_KEY is required in .env", file=sys.stderr)
-        sys.exit(1)
+        _fail("ASKDIANA_API_KEY is required in .env")
     if not platform_url:
-        print(f"Error: platform_url is required in {_CONFIG_FILE}", file=sys.stderr)
-        sys.exit(1)
-
-    # Disable SSL warnings if needed
+        _fail(f"platform_url is required in {_CONFIG_FILE}")
     if not verify_ssl:
-        try:
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        except ImportError:
-            pass
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-    # Load manifest.json to send along with registration
-    manifest = None
-    manifest_path = os.path.join(os.getcwd(), "manifest.json")
-    if os.path.exists(manifest_path):
-        try:
-            with open(manifest_path, "r") as f:
-                manifest = json.load(f)
-        except Exception as e:
-            print(f"  Warning: could not read manifest.json: {e}", file=sys.stderr)
+    manifest = _read_dev_manifest()
+    _warn_if_ui_not_built(manifest)
 
-    if manifest and isinstance(manifest.get("ui"), dict) and manifest["ui"].get("type") == "iframe":
-        # Accept either views/static/index.html (standard scaffold) or
-        # static/index.html (extensions that build directly to the project root).
-        views_static = os.path.join(os.getcwd(), "views", "static", "index.html")
-        root_static  = os.path.join(os.getcwd(), "static", "index.html")
-        if not os.path.exists(views_static) and not os.path.exists(root_static):
-            print(
-                "  Note: static/index.html not found — run "
-                "`npm run build` (or `pnpm run build`) "
-                "before opening the UI.",
-                file=sys.stderr,
-            )
-
-    # Register with platform — use tunnel URL from config if set, else localhost (relay mode)
     webhook_url = config.get("webhook_url") or f"http://localhost:{port}"
-    register_url = f"{platform_url.rstrip('/')}/api/ext/register"
-
     print(f"Registering {webhook_url} with {platform_url}...")
-
-    try:
-        import requests
-        register_payload = {"webhook_url": webhook_url}
-        if manifest:
-            register_payload["manifest"] = manifest
-        resp = requests.post(
-            register_url,
-            json=register_payload,
-            headers={"X-API-Key": api_key},
-            timeout=15,
-            verify=verify_ssl,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            print(f"  Registered! version_id={data.get('version_id', 'unknown')}")
-            _start_relay(platform_url, api_key, port, verify_ssl)
-        else:
-            print(f"  Warning: registration failed ({resp.status_code}): {resp.text[:200]}", file=sys.stderr)
-            print("  Continuing anyway — the extension will start but may not receive requests.", file=sys.stderr)
-    except Exception as e:
-        print(f"  Warning: could not reach platform: {e}", file=sys.stderr)
+    if _register(platform_url, api_key, webhook_url, manifest, verify_ssl):
+        _start_relay(platform_url, api_key, port, verify_ssl)
+    else:
         print("  Continuing anyway — the extension will start but may not receive requests.", file=sys.stderr)
 
-    # Start the Flask app
     print(f"\nStarting extension on port {port}...")
-    app_file = os.path.join(os.getcwd(), "app.py")
-    if not os.path.exists(app_file):
-        print(f"Error: app.py not found in {os.getcwd()}", file=sys.stderr)
-        sys.exit(1)
+    if not os.path.exists(os.path.join(os.getcwd(), "app.py")):
+        _fail(f"app.py not found in {os.getcwd()}")
 
-    env = os.environ.copy()
-    env["PORT"] = str(port)
-    if platform_url and not env.get("ASKDIANA_BASE_URL"):
-        env["ASKDIANA_BASE_URL"] = platform_url.rstrip("/")
+    env = {**os.environ, "PORT": str(port)}
+    if not env.get("ASKDIANA_BASE_URL"):
+        env["ASKDIANA_BASE_URL"] = platform_url
     if not verify_ssl:
         env["ASKDIANA_VERIFY_SSL"] = "false"
     try:
-        subprocess.run([sys.executable, "app.py"], env=env)
+        subprocess.run([sys.executable, "app.py"], env=env, check=False)
     except KeyboardInterrupt:
         print("\nExtension stopped.")
 
 
 def cmd_scaffold(args):
     """Generate a model, service, or controller file."""
-    kind = args.kind
-    name = args.name
-
-    if kind == "model":
-        _scaffold_model(name)
-    elif kind == "service":
-        _scaffold_service(name)
-    elif kind == "controller":
-        _scaffold_controller(name)
-    else:
-        print(f"Unknown scaffold kind: {kind}", file=sys.stderr)
-        sys.exit(1)
+    scaffolders = {"model": _scaffold_model, "service": _scaffold_service, "controller": _scaffold_controller}
+    scaffolders[args.kind](args.name)
 
 
-def _scaffold_react_views(base: str, name: str, slug: str):
-    """Write a minimal askdiana-ui-based React project (files at root, sources in views/)."""
-    import glob
-    import shutil
-
+def _scaffold_react_views(base: str, name: str, slug: str) -> None:
+    """Write a minimal askdiana-ui React project: build files at the root, sources in views/."""
     views = os.path.join(base, "views")
     os.makedirs(views, exist_ok=True)
 
-    # Copy bundled askdiana-ui tarball so pnpm/npm can install it offline
-    _data_dir = os.path.join(os.path.dirname(__file__), "data")
-    _candidates = sorted(glob.glob(os.path.join(_data_dir, "askdiana-ui-*.tgz")))
-    if _candidates:
-        _tgz_src = _candidates[-1]
-        _tgz_name = os.path.basename(_tgz_src)
-        shutil.copy2(_tgz_src, os.path.join(base, _tgz_name))
+    tarballs = _ui_tarballs()
+    if tarballs:
+        tgz_name = os.path.basename(tarballs[-1])
+        shutil.copy2(tarballs[-1], os.path.join(base, tgz_name))
     else:
-        _tgz_name = "askdiana-ui-0.2.0.tgz"
+        tgz_name = "askdiana-ui-0.2.0.tgz"
         print(
-             f"Warning: no askdiana-ui tarball in {_data_dir} — "
-             f"package.json will reference {_tgz_name}, which you must supply.",
-             file=sys.stderr,
-         )
+            f"Warning: no askdiana-ui tarball in {_DATA_DIR} — package.json will reference {tgz_name}, "
+            "which you must supply.",
+            file=sys.stderr,
+        )
 
-    # Root-level build tooling
-    _write(os.path.join(base, "package.json"), VIEWS_PACKAGE_JSON % {"slug": slug, "tgz": _tgz_name})
+    _write(os.path.join(base, "package.json"), VIEWS_PACKAGE_JSON % {"slug": slug, "tgz": tgz_name})
     _write(os.path.join(base, "vite.config.ts"), VIEWS_VITE_CONFIG)
     _write(os.path.join(base, "index.html"), VIEWS_INDEX_HTML)
     _write(os.path.join(base, "postcss.config.js"), VIEWS_POSTCSS_CONFIG)
     _write(os.path.join(base, "tailwind.config.ts"), VIEWS_TAILWIND_CONFIG)
     _write(os.path.join(base, "tsconfig.json"), VIEWS_TSCONFIG)
 
-    # React source files in views/
-    # `component` is the identifier the templates use for import and function
-    # names; `name` stays the human-readable title shown in the UI. Passing the
-    # raw name into an identifier position produced `import my-test-extApp from
-    # "./app"` for any hyphenated name -- a project that could not build at all.
     component = _to_component_name(name)
     _write(os.path.join(views, "index.tsx"), VIEWS_INDEX_TSX.format(name=name, component=component))
     _write(os.path.join(views, "app.tsx"), VIEWS_APP_TSX.format(name=name, component=component))
@@ -969,11 +911,9 @@ def _scaffold_react_views(base: str, name: str, slug: str):
     _write(os.path.join(views, "tailwind.css"), VIEWS_TAILWIND_CSS)
 
 
-
-def _scaffold_model(name: str):
+def _scaffold_model(name: str) -> None:
     class_name = _to_class_name(name)
     table_name = name.lower().replace(" ", "_")
-
     _ensure_package("models", MODELS_INIT)
     path = os.path.join(os.getcwd(), "models", f"{table_name}.py")
     if _exists_guard(path):
@@ -982,10 +922,9 @@ def _scaffold_model(name: str):
     print(f"Created model: models/{table_name}.py ({class_name})")
 
 
-def _scaffold_service(name: str):
+def _scaffold_service(name: str) -> None:
     class_name = _to_class_name(name)
     slug = name.lower().replace(" ", "_")
-
     _ensure_package("services", SERVICES_INIT)
     path = os.path.join(os.getcwd(), "services", f"{slug}_service.py")
     if _exists_guard(path):
@@ -994,46 +933,43 @@ def _scaffold_service(name: str):
     print(f"Created service: services/{slug}_service.py ({class_name}Service)")
 
 
-def _scaffold_controller(name: str):
+def _scaffold_controller(name: str) -> None:
     slug = name.lower().replace(" ", "_")
-    bp_var = f"{slug}_bp"
-
     _ensure_package("controllers", CONTROLLERS_INIT)
     path = os.path.join(os.getcwd(), "controllers", f"{slug}.py")
     if _exists_guard(path):
         return
-    _write(path, CONTROLLER_TEMPLATE.format(name=slug, bp_var=bp_var))
+    _write(path, CONTROLLER_TEMPLATE.format(name=slug, bp_var=f"{slug}_bp"))
     print(f"Created controller: controllers/{slug}.py (Blueprint: {slug})")
 
 
-# ------------------------------------------------------------------ #
-# DB commands                                                          #
-# ------------------------------------------------------------------ #
-
-# Validation rules (mirrors backend extensions_schema_validator.py)
-_ALLOWED_COLUMN_TYPES = {
-    "string", "text", "integer", "float", "boolean",
-    "datetime", "date", "json",
-}
-_RESERVED_TABLE_NAMES = {
-    "extension_data", "extension_storage", "extension_schema_registry",
-    "alembic_version",
-}
-_MAX_TABLE_NAME_LENGTH = 64
-_MAX_COLUMNS_PER_TABLE = 50
+def _ensure_package(dir_name: str, init_content: str = "") -> None:
+    """Create <cwd>/<dir_name>/ as a package on first use; an existing folder only gets a missing __init__.py."""
+    path = os.path.join(os.getcwd(), dir_name)
+    is_new = not os.path.isdir(path)
+    os.makedirs(path, exist_ok=True)
+    init_path = os.path.join(path, "__init__.py")
+    if not os.path.exists(init_path):
+        _write(init_path, init_content)
+    if is_new:
+        print(f"Created {dir_name}/ package")
 
 
-def _validate_schema(schema: dict) -> list:
-    """Validate a schema dict using the same rules as the backend.
+def _exists_guard(path: str) -> bool:
+    """True (with a warning) when *path* exists, so scaffolding never overwrites the developer's file."""
+    if not os.path.exists(path):
+        return False
+    print(f"Skipped: {os.path.relpath(path, os.getcwd())} already exists.", file=sys.stderr)
+    return True
 
-    Returns a list of error strings (empty = valid).
-    """
-    errors = []
+
+def _validate_schema(schema: dict) -> List[str]:
+    """Check a schema with the backend's rules. Returns the errors; empty means valid."""
     tables = schema.get("tables", [])
     if not tables:
-        errors.append("Schema must declare at least one table")
-        return errors
+        return ["Schema must declare at least one table"]
 
+    errors = []
     seen_tables = set()
     for table in tables:
         name = table.get("name", "")
@@ -1057,135 +993,93 @@ def _validate_schema(schema: dict) -> list:
         if len(columns) > _MAX_COLUMNS_PER_TABLE:
             errors.append(f"Table '{name}' exceeds {_MAX_COLUMNS_PER_TABLE} column limit")
 
-        has_pk = False
-        seen_cols = set()
-        for col in columns:
-            col_name = col.get("name", "")
-            col_type = col.get("type", "")
-            if not col_name:
+        seen_columns = set()
+        for column in columns:
+            column_name = column.get("name", "")
+            column_type = column.get("type", "")
+            if not column_name:
                 errors.append(f"Table '{name}': column name is required")
-            if col_name in seen_cols:
-                errors.append(f"Table '{name}': duplicate column '{col_name}'")
-            seen_cols.add(col_name)
-            if col_type not in _ALLOWED_COLUMN_TYPES:
+            if column_name in seen_columns:
+                errors.append(f"Table '{name}': duplicate column '{column_name}'")
+            seen_columns.add(column_name)
+            if column_type not in _ALLOWED_COLUMN_TYPES:
                 errors.append(
-                    f"Table '{name}', column '{col_name}': "
-                    f"type '{col_type}' not allowed. "
+                    f"Table '{name}', column '{column_name}': type '{column_type}' not allowed. "
                     f"Use: {', '.join(sorted(_ALLOWED_COLUMN_TYPES))}"
                 )
-            if col.get("primary_key"):
-                has_pk = True
-        if not has_pk:
+        if not any(column.get("primary_key") for column in columns):
             errors.append(f"Table '{name}' must have at least one primary key column")
 
     return errors
 
 
 def _discover_local_models():
-    """Discover ExtModel subclasses from the local models/ package."""
+    """ExtModel subclasses from the project's models/ package."""
     cwd = os.getcwd()
-    pkg_name = os.path.basename(cwd)
-
-    # Add cwd's parent to sys.path so 'pkg_name.models' is importable
-    parent = os.path.dirname(cwd)
-    if parent not in sys.path:
-        sys.path.insert(0, parent)
-    # Also add cwd itself for flat imports
-    if cwd not in sys.path:
-        sys.path.insert(0, cwd)
-
-    from askdiana.discovery import discover_models
-    models = discover_models(f"{pkg_name}.models")
-
-    if not models:
-        # Fallback: try just "models" as a package (if cwd is on sys.path)
-        models = discover_models("models")
-
-    return models
+    for path in (os.path.dirname(cwd), cwd):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    return discover_models(f"{os.path.basename(cwd)}.models") or discover_models("models")
 
 
-def _build_combined_schema(models):
-    """Build combined schema from all discovered models."""
-    all_tables = []
-    for model in models:
-        schema = model.to_schema()
-        all_tables.extend(schema["tables"])
-    return {"tables": all_tables}
+def _build_combined_schema(models) -> dict:
+    return {"tables": [table for model in models for table in model.to_schema()["tables"]]}
 
 
-def cmd_db(args):
-    """Run a db subcommand."""
-    subcmd = args.db_command
-
-    if subcmd == "validate":
-        _cmd_db_validate()
-    elif subcmd == "schema":
-        _cmd_db_schema()
-    elif subcmd == "push":
-        _cmd_db_push(args)
-    else:
-        print(f"Unknown db command: {subcmd}", file=sys.stderr)
-        sys.exit(1)
-
-
-def _cmd_db_validate():
-    """Discover models and validate their schemas locally."""
+def _require_models():
     models = _discover_local_models()
     if not models:
         print("No models found in models/ directory.")
         print("Make sure you're running this from your extension project root.")
         sys.exit(1)
+    return models
 
+
+def _print_errors(header: str, errors: List[str]) -> None:
+    print(header)
+    for error in errors:
+        print(f"  - {error}")
+
+
+def cmd_db(args):
+    """Run a db subcommand."""
+    commands = {"validate": _cmd_db_validate, "schema": _cmd_db_schema, "push": lambda: _cmd_db_push(args)}
+    commands[args.db_command]()
+
+
+def _cmd_db_validate() -> None:
+    models = _require_models()
     schema = _build_combined_schema(models)
     errors = _validate_schema(schema)
 
     print(f"Found {len(models)} model(s): {', '.join(m.__name__ for m in models)}")
     print()
-
     for table in schema["tables"]:
-        cols = table["columns"]
         print(f"  {table['name']}")
-        for col in cols:
+        for column in table["columns"]:
             flags = []
-            if col.get("primary_key"):
+            if column.get("primary_key"):
                 flags.append("PK")
-            if col.get("nullable") is False:
+            if column.get("nullable") is False:
                 flags.append("NOT NULL")
-            if col.get("max_length"):
-                flags.append(f"max={col['max_length']}")
+            if column.get("max_length"):
+                flags.append(f"max={column['max_length']}")
             flag_str = f"  [{', '.join(flags)}]" if flags else ""
-            print(f"    {col['name']:30s} {col['type']:10s}{flag_str}")
+            print(f"    {column['name']:30s} {column['type']:10s}{flag_str}")
         print()
 
     if errors:
-        print(f"FAIL  {len(errors)} validation error(s):")
-        for err in errors:
-            print(f"  - {err}")
+        _print_errors(f"FAIL  {len(errors)} validation error(s):", errors)
         sys.exit(1)
-    else:
-        print("OK  All schemas valid.")
+    print("OK  All schemas valid.")
 
 
-def _cmd_db_schema():
-    """Print the JSON schema that would be sent to the backend."""
-    models = _discover_local_models()
-    if not models:
-        print("No models found in models/ directory.")
-        sys.exit(1)
-
-    schema = _build_combined_schema(models)
-    print(json.dumps(schema, indent=2))
+def _cmd_db_schema() -> None:
+    print(json.dumps(_build_combined_schema(_require_models()), indent=2))
 
 
-def _cmd_db_push(args):
-    """Register and apply schemas via the API."""
-    # Load .env from the current directory so developers don't need to export vars
-    env_path = os.path.join(os.getcwd(), ".env")
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(dotenv_path=env_path, override=True)
-    except ImportError:
-        print("Warning: python-dotenv not installed. Install it or export env vars manually.", file=sys.stderr)
+def _cmd_db_push(args) -> None:
+    _load_env()
     config = _load_project_config()
     install_id = args.install_id or os.environ.get("ASKDIANA_INSTALL_ID", "")
     version = args.version or "1.0.0"
@@ -1193,307 +1087,147 @@ def _cmd_db_push(args):
     base_url = config.get("platform_url", "")
 
     if not api_key:
-        print("Error: ASKDIANA_API_KEY environment variable is required.", file=sys.stderr)
-        sys.exit(1)
+        _fail("ASKDIANA_API_KEY environment variable is required.")
     if not base_url:
-        print(f"Error: platform_url is required in {_CONFIG_FILE}", file=sys.stderr)
-        sys.exit(1)
+        _fail(f"platform_url is required in {_CONFIG_FILE}")
     if not install_id:
-        print("Error: --install-id is required (or set ASKDIANA_INSTALL_ID).", file=sys.stderr)
-        sys.exit(1)
+        _fail("--install-id is required (or set ASKDIANA_INSTALL_ID).")
 
-    models = _discover_local_models()
-    if not models:
-        print("No models found in models/ directory.")
-        sys.exit(1)
-
-    # Validate locally first
+    models = _require_models()
     schema = _build_combined_schema(models)
     errors = _validate_schema(schema)
     if errors:
-        print(f"FAIL  Local validation failed with {len(errors)} error(s):")
-        for err in errors:
-            print(f"  - {err}")
+        _print_errors(f"FAIL  Local validation failed with {len(errors)} error(s):", errors)
         sys.exit(1)
 
     print(f"Pushing {len(models)} model(s) to {base_url} ...")
-
-    from askdiana.client import AskDianaClient
     client = AskDianaClient(api_key=api_key, base_url=base_url)
 
-    # Register
     try:
-        reg = client.register_schema(install_id, version, schema)
-        print(f"  Registered: {reg.get('message', 'ok')}")
-    except Exception as exc:
+        registered = client.register_schema(install_id, version, schema)
+    except (requests.RequestException, RuntimeError) as exc:
         print(f"  FAIL register: {exc}", file=sys.stderr)
         sys.exit(1)
+    print(f"  Registered: {registered.get('message', 'ok')}")
 
-    # Apply each table
     for table in schema["tables"]:
         table_name = table["name"]
         try:
-            res = client.apply_schema(install_id, table_name)
-            print(f"  Applied: {table_name} -- {res.get('message', 'ok')}")
-        except Exception as exc:
+            applied = client.apply_schema(install_id, table_name)
+        except (requests.RequestException, RuntimeError) as exc:
             print(f"  FAIL apply {table_name}: {exc}", file=sys.stderr)
             sys.exit(1)
+        print(f"  Applied: {table_name} -- {applied.get('message', 'ok')}")
 
     print("OK  All schemas pushed and applied.")
 
 
-# ------------------------------------------------------------------ #
-# Helpers                                                              #
-# ------------------------------------------------------------------ #
-
-
-def _to_class_name(name: str) -> str:
-    """Convert 'task_tracker' or 'task' to 'TaskTracker' or 'Task'."""
-    return "".join(word.capitalize() for word in name.replace("-", "_").split("_"))
-
-
-def _to_component_name(name: str) -> str:
-    """Convert an extension name into a valid JS/TS identifier prefix.
-
-    'my-test-ext' -> 'MyTestExt', 'notes app' -> 'NotesApp', '2fa' -> 'Ext2fa'.
-
-    Distinct from _to_class_name because the generated React sources interpolate
-    this straight into `import ...` and `export default function ...` positions,
-    where anything non-alphanumeric is a syntax error. _to_class_name only
-    strips hyphens and underscores (leaving spaces intact) and its .capitalize()
-    would flatten internal capitals, turning 'CuraAI' into 'Curaai'.
-    """
-    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
-    ident = "".join(p[:1].upper() + p[1:] for p in parts)
-    if not ident or ident[0].isdigit():
-        ident = f"Ext{ident}"
-    return ident
-
-
-def _write(path: str, content: str):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-
-
-def _ensure_package(dir_name: str, init_content: str = ""):
-    """Create <cwd>/<dir_name>/ as a Python package if it doesn't exist yet.
-
-    Used by the scaffold commands so folders are created lazily (init no longer
-    makes them). An existing folder is left as-is; we only add __init__.py when
-    it's missing.
-    """
-    d = os.path.join(os.getcwd(), dir_name)
-    is_new = not os.path.isdir(d)
-    os.makedirs(d, exist_ok=True)
-    init_path = os.path.join(d, "__init__.py")
-    if not os.path.exists(init_path):
-        _write(init_path, init_content)
-    if is_new:
-        print(f"Created {dir_name}/ package")
-
-
-def _exists_guard(path: str) -> bool:
-    """Return True (and warn) if *path* already exists, so callers can skip it
-    instead of silently overwriting the developer's file."""
-    if os.path.exists(path):
-        rel = os.path.relpath(path, os.getcwd())
-        print(f"Skipped: {rel} already exists.", file=sys.stderr)
-        return True
-    return False
-
-
-# ------------------------------------------------------------------ #
-# Package & Deploy commands                                            #
-# ------------------------------------------------------------------ #
-
-# Files and directories to exclude from the package
-_PACKAGE_EXCLUDES = {
-    ".env", ".env.local", ".env.production", ".env.development",
-    ".askdiana.json",
-    "__pycache__", ".git", ".venv", "venv", "env",
-    "node_modules", ".mypy_cache", ".pytest_cache",
-    ".DS_Store", "Thumbs.db",
-}
-
-# SDK/platform env vars stripped from .env before packaging
-_ENV_STRIP_PREFIXES = (
-    "ASKDIANA_UPLOAD_URL",
-    "ASKDIANA_EXTENSION_ID", "ASKDIANA_VERSION_ID", "ASKDIANA_VERIFY_SSL",
-    "ASKDIANA_INSTALL_ID",
-)
-
-
-def _sanitize_env_file(src_path: str, dest_path: str):
-    """Copy .env but strip SDK/platform credentials — keep only runtime vars."""
-    with open(src_path, "r") as f:
-        lines = f.readlines()
-    with open(dest_path, "w") as f:
-        for line in lines:
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                key = stripped.split("=", 1)[0].strip()
-                if key.startswith(_ENV_STRIP_PREFIXES):
-                    continue
-            f.write(line)
-
-
-def cmd_package(args):
-    """Create a deployable zip package from the current extension project."""
-    cwd = os.getcwd()
-
-    # Validate required files
-    required = ["app.py", "requirements.txt", "manifest.json"]
-    missing = [f for f in required if not os.path.exists(os.path.join(cwd, f))]
+def _check_project_files(project_dir: str) -> None:
+    missing = [name for name in _REQUIRED_PROJECT_FILES if not os.path.exists(os.path.join(project_dir, name))]
     if missing:
         print(f"Error: missing required files: {', '.join(missing)}", file=sys.stderr)
         print("Make sure you're running this from your extension project root.")
         sys.exit(1)
 
-    # Read manifest for slug and version
-    try:
-        with open(os.path.join(cwd, "manifest.json"), "r") as f:
-            manifest = json.load(f)
-    except Exception as e:
-        print(f"Error reading manifest.json: {e}", file=sys.stderr)
-        sys.exit(1)
 
+def _zip_project(project_dir: str, output: str) -> int:
+    """Zip the project, leaving out secrets, caches and the archive itself. Returns the file count."""
+    output_path = os.path.abspath(output)
+    count = 0
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(project_dir):
+            dirs[:] = [d for d in dirs if d not in _PACKAGE_EXCLUDES]
+            for name in files:
+                if name in _PACKAGE_EXCLUDES or name.startswith(".env") or name.endswith((".pyc", ".pyo")):
+                    continue
+                path = os.path.join(root, name)
+                if os.path.abspath(path) == output_path:
+                    continue
+                zf.write(path, os.path.relpath(path, project_dir))
+                count += 1
+    return count
+
+
+def cmd_package(args):
+    """Create a deployable zip package from the current extension project."""
+    cwd = os.getcwd()
+    _check_project_files(cwd)
+    manifest = _read_manifest(cwd)
     slug = manifest.get("slug", os.path.basename(cwd))
     version = manifest.get("version", "1.0.0")
-    output_name = args.output or f"extension-{slug}-{version}.zip"
+    output = args.output or f"extension-{slug}-{version}.zip"
 
-    import zipfile as _zf
+    count = _zip_project(cwd, output)
 
-    file_count = 0
-    with _zf.ZipFile(output_name, "w", _zf.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(cwd):
-            # Skip excluded directories
-            dirs[:] = [d for d in dirs if d not in _PACKAGE_EXCLUDES]
-            for fname in files:
-                if fname in _PACKAGE_EXCLUDES or fname.startswith(".env"):
-                    continue
-                if fname.endswith((".pyc", ".pyo")):
-                    continue
-                full_path = os.path.join(root, fname)
-                arc_name = os.path.relpath(full_path, cwd)
-                zf.write(full_path, arc_name)
-                file_count += 1
-
-    size_kb = os.path.getsize(output_name) / 1024
-    print(f"Package created: {output_name}")
-    print(f"  Files: {file_count}")
-    print(f"  Size: {size_kb:.1f} KB")
+    print(f"Package created: {output}")
+    print(f"  Files: {count}")
+    print(f"  Size: {os.path.getsize(output) / 1024:.1f} KB")
     print(f"  Slug: {slug}")
     print(f"  Version: {version}")
 
 
 def cmd_deploy(args):
-    """Package and upload to Ask DIANA for platform-hosted deployment.
+    """Package the project and upload it for platform-hosted deployment.
 
-    Only requires ASKDIANA_API_KEY in .env and platform_url in .askdiana.json.
-    The extension is identified by the slug + version in manifest.json.
-    No extension_id or version_id needed.
+    Needs ASKDIANA_API_KEY in .env and platform_url in .askdiana.json; the extension is
+    identified by the slug and version in manifest.json.
     """
-    # Load .env from the current working directory
-    env_path = os.path.join(os.getcwd(), ".env")
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(dotenv_path=env_path, override=True)
-    except ImportError:
-        print("Warning: python-dotenv not installed. Install it or export env vars manually.", file=sys.stderr)
-
+    _load_env()
     config = _load_project_config()
     api_key = os.environ.get("ASKDIANA_API_KEY", "")
-    base_url = config.get("platform_url", "") or os.environ.get("ASKDIANA_UPLOAD_URL", "")
-    # Check both env var and .askdiana.json for verify_ssl
-    _vs_env = os.environ.get("ASKDIANA_VERIFY_SSL", "").lower()
-    _vs_cfg = str(config.get("verify_ssl", "")).lower()
-    verify_ssl = not (_vs_env in ("false", "0", "no") or _vs_cfg in ("false", "0", "no"))
+    base_url = (config.get("platform_url", "") or os.environ.get("ASKDIANA_UPLOAD_URL", "")).rstrip("/")
+    verify_ssl = _verify_ssl(config)
 
     if not api_key:
-        print("Error: ASKDIANA_API_KEY is required in .env", file=sys.stderr)
-        sys.exit(1)
+        _fail("ASKDIANA_API_KEY is required in .env")
     if not base_url:
-        print(f"Error: platform_url is required in {_CONFIG_FILE}", file=sys.stderr)
-        sys.exit(1)
+        _fail(f"platform_url is required in {_CONFIG_FILE}")
 
-    # Package first
     cwd = os.getcwd()
-    required = ["app.py", "requirements.txt", "manifest.json"]
-    missing = [f for f in required if not os.path.exists(os.path.join(cwd, f))]
-    if missing:
-        print(f"Error: missing required files: {', '.join(missing)}", file=sys.stderr)
-        sys.exit(1)
-
-    try:
-        with open(os.path.join(cwd, "manifest.json"), "r") as f:
-            manifest = json.load(f)
-    except Exception as e:
-        print(f"Error reading manifest.json: {e}", file=sys.stderr)
-        sys.exit(1)
-
+    _check_project_files(cwd)
+    manifest = _read_manifest(cwd)
     slug = manifest.get("slug", os.path.basename(cwd))
     version = manifest.get("version", "1.0.0")
     package_name = f"extension-{slug}-{version}.zip"
 
-    import zipfile as _zf
-
     print(f"Packaging {slug} v{version}...")
-    with _zf.ZipFile(package_name, "w", _zf.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(cwd):
-            dirs[:] = [d for d in dirs if d not in _PACKAGE_EXCLUDES]
-            for fname in files:
-                if fname in _PACKAGE_EXCLUDES or fname.startswith(".env") or fname.endswith((".pyc", ".pyo")):
-                    continue
-                full_path = os.path.join(root, fname)
-                arc_name = os.path.relpath(full_path, cwd)
-                zf.write(full_path, arc_name)
+    _zip_project(cwd, package_name)
 
-    # Upload via /api/marketplace/deploy (resolved by API key + manifest slug/version)
-    import requests
-
-    url = f"{base_url.rstrip('/')}/api/marketplace/deploy"
     print(f"Uploading to {base_url}...")
-
-    with open(package_name, "rb") as f:
-        resp = requests.post(
-            url,
-            headers={"X-API-Key": api_key},
-            files={"file": (package_name, f, "application/zip")},
-            timeout=120,
-            verify=verify_ssl,
-        )
-
-    # Clean up local package
     try:
-        os.remove(package_name)
-    except Exception:
-        pass
+        with open(package_name, "rb") as f:
+            response = requests.post(
+                f"{base_url}/api/marketplace/deploy",
+                headers={"X-API-Key": api_key},
+                files={"file": (package_name, f, "application/zip")},
+                timeout=120,
+                verify=verify_ssl,
+            )
+    except requests.RequestException as e:
+        _fail(f"upload failed: {e}")
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(package_name)
 
-    if resp.status_code == 200:
-        data = resp.json()
-        print(f"Upload successful!")
-        print(f"  Deployment type: platform_hosted")
-        print(f"  Status: {data.get('version', {}).get('status', 'unknown')}")
-        print()
-        print("Next steps:")
-        print("  1. An admin will review your code for security")
-        print("  2. Set your environment variables in the Developer Portal")
-        print("  3. Once approved, press Start on the version to run it")
-        print("  4. When it is running, your extension shows in the marketplace")
-    else:
-        print(f"Upload failed ({resp.status_code}):", file=sys.stderr)
-        try:
-            print(f"  {resp.json().get('message', resp.text)}", file=sys.stderr)
-        except Exception:
-            print(f"  {resp.text}", file=sys.stderr)
+    if response.status_code != 200:
+        print(f"Upload failed ({response.status_code}):", file=sys.stderr)
+        print(f"  {_json_body(response).get('message', response.text)}", file=sys.stderr)
         sys.exit(1)
+
+    status = _json_body(response).get("version", {}).get("status", "unknown")
+    print("Upload successful!")
+    print("  Deployment type: platform_hosted")
+    print(f"  Status: {status}")
+    print()
+    print("Next steps:")
+    print("  1. An admin will review your code for security")
+    print("  2. Set your environment variables in the Developer Portal")
+    print("  3. Once approved, press Start on the version to run it")
+    print("  4. When it is running, your extension shows in the marketplace")
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        prog="askdiana",
-        description="Ask DIANA Extension SDK CLI",
-    )
+    parser = argparse.ArgumentParser(prog="askdiana", description="Ask DIANA Extension SDK CLI")
     sub = parser.add_subparsers(dest="command")
 
     init_p = sub.add_parser("init", help="Create a new extension project")
@@ -1509,13 +1243,13 @@ def main():
             "Omit to be prompted interactively."
         ),
     )
-
     init_p.add_argument(
         "--erp",
         action="store_true",
         help="Start an ERP / accounting connector on the askdiana.erp kit (pack, demo data, tests, dashboard views).",
     )
     init_p.add_argument("--color", help="Brand colour for charts with --erp, e.g. #13B5EA")
+
     dev_p = sub.add_parser("dev", help="Register with platform and start local dev server")
     dev_p.add_argument("--port", type=int, default=None, help="Port to run on (default: $PORT from .env, else 5000)")
 
@@ -1538,21 +1272,19 @@ def main():
     sub.add_parser("deploy", help="Package and upload for platform-hosted deployment")
 
     args = parser.parse_args()
-
-    if args.command == "init":
-        cmd_init(args)
-    elif args.command == "dev":
-        cmd_dev(args)
-    elif args.command == "scaffold":
-        cmd_scaffold(args)
-    elif args.command == "db":
-        cmd_db(args)
-    elif args.command == "package":
-        cmd_package(args)
-    elif args.command == "deploy":
-        cmd_deploy(args)
-    else:
+    commands = {
+        "init": cmd_init,
+        "dev": cmd_dev,
+        "scaffold": cmd_scaffold,
+        "db": cmd_db,
+        "package": cmd_package,
+        "deploy": cmd_deploy,
+    }
+    command = commands.get(args.command)
+    if command is None:
         parser.print_help()
+        return
+    command(args)
 
 
 if __name__ == "__main__":

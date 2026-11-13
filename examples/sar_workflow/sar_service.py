@@ -6,19 +6,19 @@ it stores the conversation context and redirects the user to the SAR
 form UI, pre-populated with extracted details.
 """
 
-import os
 import json
-import uuid
 import logging
-from datetime import datetime
+import uuid
 
-from flask import request as flask_request, jsonify, render_template, url_for
+from flask import jsonify, render_template, request
 
 logger = logging.getLogger(__name__)
 
 # In-memory store for demo purposes. In production this would use
 # the AskDiana data API (client.set_data / client.get_data).
 _pending_reports = {}
+
+_DOC_EXTENSIONS = {"pdf", "docx", "xlsx", "csv", "png", "jpg", "msg"}
 
 
 class SarInvokeService:
@@ -29,11 +29,10 @@ class SarInvokeService:
         self._register_routes()
 
     def _register_routes(self):
-
         @self._app.flask.route("/api/invoke", methods=["POST"])
         def _invoke():
             self._app.verify_request()
-            body = flask_request.get_json() or {}
+            body = request.get_json() or {}
             return self._handle_invoke(body)
 
         @self._app.flask.route("/ui")
@@ -44,22 +43,11 @@ class SarInvokeService:
         def _submit():
             return self._handle_submit()
 
-    # ------------------------------------------------------------------
-    # Invoke handler — receives conversation context from platform
-    # ------------------------------------------------------------------
-
     def _handle_invoke(self, body: dict):
         install_id = body.get("install_id", "")
-        params = body.get("parameters", {})
-        last_response = body.get("last_response", "")
-        title = body.get("title", "")
-        conversation = body.get("conversation", [])
+        context = self._extract_context(body.get("last_response", ""), body.get("conversation", []))
+        context["priority"] = body.get("parameters", {}).get("priority", "high")
 
-        # Extract relevant details from the conversation
-        context = self._extract_context(last_response, conversation)
-        context["priority"] = params.get("priority", "high")
-
-        # Store for the UI to pick up
         report_id = str(uuid.uuid4())[:8]
         _pending_reports[report_id] = context
 
@@ -68,38 +56,22 @@ class SarInvokeService:
             install_id, report_id, context.get("subject_name", "unknown"),
         )
 
-        # Return redirect to the form UI with the report context
-        base_url = flask_request.host_url.rstrip("/")
-        form_url = f"{base_url}/ui?report_id={report_id}&install_id={install_id}"
-
-        return jsonify({
-            "result_type": "redirect",
-            "url": form_url,
-        }), 200
-
-    # ------------------------------------------------------------------
-    # UI handler — serves the SAR form
-    # ------------------------------------------------------------------
+        form_url = f"{request.host_url.rstrip('/')}/ui?report_id={report_id}&install_id={install_id}"
+        return jsonify({"result_type": "redirect", "url": form_url}), 200
 
     def _serve_ui(self):
-        report_id = flask_request.args.get("report_id", "")
-        install_id = flask_request.args.get("install_id", "")
+        report_id = request.args.get("report_id", "")
+        install_id = request.args.get("install_id", "")
 
-        # Load context from invoke, or fall back to mock data for demo
-        context = _pending_reports.get(report_id, self._mock_context())
-
+        context = _pending_reports.get(report_id) or self._mock_context()
         return render_template(
             "index.html",
             context_json=json.dumps(context),
             install_id=install_id,
         )
 
-    # ------------------------------------------------------------------
-    # Submit handler
-    # ------------------------------------------------------------------
-
     def _handle_submit(self):
-        body = flask_request.get_json() or {}
+        body = request.get_json() or {}
         ref = body.get("reference", "unknown")
         logger.info("SAR submitted: %s", ref)
 
@@ -107,26 +79,16 @@ class SarInvokeService:
         # the company's compliance system.
         return jsonify({"ok": True, "reference": ref}), 200
 
-    # ------------------------------------------------------------------
-    # Context extraction from conversation
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _extract_context(last_response: str, conversation: list) -> dict:
-        """Pull structured fields from the AI's last response and
-        conversation history. In production this could use an LLM call
-        to extract entities; for now we use the last response as the
-        narrative and pull any document references from the conversation."""
+        """The AI's last response as the narrative, plus file names mentioned in the conversation.
 
-        # Collect document references mentioned in the conversation
+        A production version could ask an LLM to extract the subject, amounts and dates.
+        """
         docs = []
         for msg in conversation:
-            content = msg.get("content", "")
-            # Simple heuristic: look for file-like references
-            for word in content.split():
-                if "." in word and word.split(".")[-1].lower() in (
-                    "pdf", "docx", "xlsx", "csv", "png", "jpg", "msg"
-                ):
+            for word in msg.get("content", "").split():
+                if "." in word and word.rsplit(".", 1)[-1].lower() in _DOC_EXTENSIONS:
                     clean = word.strip("(),;:\"'")
                     if clean not in docs:
                         docs.append(clean)

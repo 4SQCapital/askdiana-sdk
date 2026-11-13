@@ -68,10 +68,6 @@ def verify_bearer_token(
     return True
 
 
-# ------------------------------------------------------------------
-# Backwards-compatible alias
-# ------------------------------------------------------------------
-
 def verify_webhook(
     request_body=None,
     signature_header: str = "",
@@ -97,12 +93,9 @@ def verify_webhook(
         DeprecationWarning,
         stacklevel=2,
     )
-    # New-style Bearer auth
-    auth = authorization_header or ""
-    key = expected_key or secret or ""
-    if auth:
+    if authorization_header:
         try:
-            return verify_bearer_token(auth, key)
+            return verify_bearer_token(authorization_header, expected_key or secret or "")
         except ValueError as exc:
             raise WebhookVerificationError(str(exc)) from exc
 

@@ -2,8 +2,11 @@
 notes controller -- Flask Blueprint with routes.
 """
 
-from flask import Blueprint, request, jsonify, g, current_app
+import requests
+from flask import Blueprint, current_app, g, jsonify, request
+
 from askdiana.controller import install_id_required
+
 try:
     from notes_app.services.note_service import NoteService
 except ImportError:
@@ -45,7 +48,7 @@ def get_note(note_id):
     svc = _get_service()
     try:
         note = svc.get_note(g.install_id, note_id)
-    except Exception:
+    except requests.HTTPError:
         note = None
     if not note:
         return jsonify({"success": False, "error": "Note not found"}), 404
@@ -77,6 +80,6 @@ def delete_note(note_id):
     svc = _get_service()
     try:
         svc.delete_note(g.install_id, note_id)
-    except Exception:
+    except requests.HTTPError:
         return jsonify({"success": False, "error": "Note not found"}), 404
     return jsonify({"success": True, "message": "Note deleted"}), 200

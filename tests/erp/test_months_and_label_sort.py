@@ -3,7 +3,6 @@ import unittest
 from askdiana.erp.charts import pack_series
 from askdiana.erp.mapping import map_record
 from askdiana.erp.pack import _parse_pack, _validate
-
 from tests.erp.test_credentials import raw_pack
 from tests.erp.test_query_paging_and_derive import TOKEN_YAML_AUTH
 

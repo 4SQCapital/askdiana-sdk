@@ -2,7 +2,6 @@ import time
 
 import jwt
 import pytest
-from flask import Flask
 
 from askdiana import AskDianaClient, ContextError, Persona, verify_context
 from askdiana.app import ExtensionApp

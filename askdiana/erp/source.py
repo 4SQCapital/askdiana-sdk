@@ -42,7 +42,6 @@ class DataSource:
         self._demo_lock = threading.Lock()
         connector.on_tokens_changed.append(self.invalidate)
 
-    # ------------------------------------------------------------ public
 
     def mode(self, install_id: str | None) -> str:
         if install_id and self._connector.is_connected(install_id):
@@ -65,7 +64,9 @@ class DataSource:
         self._cache.set(key, result)
         return result
 
-    def fetch_many(self, install_id: str | None, entity_names: Iterable[str]) -> tuple[dict[str, list[dict]], tuple[str, ...]]:
+    def fetch_many(
+        self, install_id: str | None, entity_names: Iterable[str]
+    ) -> tuple[dict[str, list[dict]], tuple[str, ...]]:
         data, truncated = {}, []
         for name in dict.fromkeys(entity_names):
             result = self.fetch(install_id, name)
@@ -77,7 +78,6 @@ class DataSource:
     def invalidate(self, install_id: str) -> None:
         self._cache.invalidate_where(lambda key: key[0] == install_id)
 
-    # ------------------------------------------------------------ live
 
     def _fetch_live(self, install_id: str, entity: EntitySpec) -> FetchResult:
         def send(path: str, params: Mapping[str, Any], body: Any = None):
@@ -95,7 +95,6 @@ class DataSource:
     def _mapped(entity: EntitySpec, raw: list[dict], *, truncated: bool = False) -> FetchResult:
         return FetchResult([map_record(entity, record) for record in raw], truncated)
 
-    # ------------------------------------------------------------ demo
 
     def _demo_rows(self, entity: EntitySpec) -> list[dict]:
         with self._demo_lock:

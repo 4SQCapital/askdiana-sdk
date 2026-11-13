@@ -22,11 +22,11 @@ class TTLCache:
                 del self._items[key]
                 return False, None
             return True, value
-    
+
     def set(self, key: Hashable, value: Any) -> None:
         with self._lock:
             self._items[key] = (time.monotonic() + self._ttl, value)
-    
+
     def invalidate_where(self, predicate: Callable[[Hashable], bool]) -> None:
         with self._lock:
             for key in [k for k in self._items if predicate(k)]:

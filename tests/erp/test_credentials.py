@@ -2,6 +2,8 @@ import unittest
 from urllib.parse import parse_qs, urlparse
 
 import yaml
+from flask import Flask, jsonify, request
+
 from askdiana.erp import constants as C
 from askdiana.erp import http
 from askdiana.erp.connect import connect_blueprint
@@ -10,8 +12,6 @@ from askdiana.erp.credentials import check_url
 from askdiana.erp.errors import ErpError
 from askdiana.erp.pack import _parse_pack, _validate
 from askdiana.erp.transport import DirectTransport
-from flask import Flask, jsonify, request
-
 from tests.erp.fakes import FakeClient, Served, env
 
 API_KEY = "key-123"
@@ -67,8 +67,12 @@ def raw_pack(auth: dict) -> dict:
     assistant.update(intents=[], fallback_endpoints=[], fallback_charts=[], summary_metrics=[], summary_breakdowns=[])
     return {
         "id": "acme", "label": "Acme ERP", "auth": auth,
-        "paging": {"page_param": "page", "size_param": "per_page", "page_size": 50, "max_pages": 2, "more_path": "more"},
-        "entities": {"items": {"path": "/items", "records_path": "data", "fields": {"Id": {"path": "id", "type": "id"}}}},
+        "paging": {
+            "page_param": "page", "size_param": "per_page", "page_size": 50, "max_pages": 2, "more_path": "more",
+        },
+        "entities": {
+            "items": {"path": "/items", "records_path": "data", "fields": {"Id": {"path": "id", "type": "id"}}},
+        },
         "assistant": assistant,
     }
 

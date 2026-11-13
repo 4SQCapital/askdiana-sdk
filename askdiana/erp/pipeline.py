@@ -61,7 +61,8 @@ class AnswerPipeline:
         a = self._pack.assistant
         try:
             result = self._llm.complete_json(self._planner_prompt, f"{_today_line()}\nQuestion: {question}")
-            result["endpoints"] = [e for e in result.get("endpoints", []) if e in self._pack.entities][:C.MAX_PLANNER_ENDPOINTS]
+            known = [e for e in result.get("endpoints", []) if e in self._pack.entities]
+            result["endpoints"] = known[:C.MAX_PLANNER_ENDPOINTS]
             if not result["endpoints"] and result.get("intent") != C.INTENT_OUT_OF_SCOPE:
                 result["endpoints"] = list(a.fallback_endpoints)
             return result

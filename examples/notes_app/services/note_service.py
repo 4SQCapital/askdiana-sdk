@@ -4,6 +4,7 @@ NoteService -- business logic for note.
 
 import uuid
 from datetime import datetime, timezone
+
 from askdiana import ExtensionService
 
 

@@ -2,17 +2,18 @@
 notes_app -- Ask DIANA Extension.
 """
 
-import os
 import logging
+import os
 
 from dotenv import load_dotenv
-from flask import send_from_directory, request, jsonify
-
-load_dotenv()
+from flask import jsonify, request, send_from_directory
 
 from askdiana import ExtensionApp
 
+load_dotenv()
 logging.basicConfig(level=logging.INFO)
+
+STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 app = ExtensionApp("notes_app")
 
@@ -20,13 +21,8 @@ app = ExtensionApp("notes_app")
 @app.flask.route("/webhooks/install", methods=["POST"])
 def on_install():
     app.verify_request()
-
-    body = request.get_json()
-    install_id = body["data"]["install_id"]
-
-    # Register and apply all discovered models
+    install_id = request.get_json()["data"]["install_id"]
     app.setup_models(install_id, version="1.0.0")
-
     return jsonify({"ok": True}), 200
 
 
@@ -38,18 +34,13 @@ def on_uninstall():
 
 @app.flask.route("/ui")
 def extension_ui():
-    return send_from_directory(
-        os.path.join(os.path.dirname(__file__), "static"), "index.html",
-    )
+    return send_from_directory(STATIC_DIR, "index.html")
 
 
 @app.flask.route("/ui/<path:filename>")
 def extension_ui_assets(filename):
-    return send_from_directory(
-        os.path.join(os.path.dirname(__file__), "static"), filename,
-    )
+    return send_from_directory(STATIC_DIR, filename)
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(port=port, debug=False)
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=False)

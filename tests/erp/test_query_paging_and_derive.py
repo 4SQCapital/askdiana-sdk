@@ -9,7 +9,6 @@ from askdiana.erp.mapping import map_record
 from askdiana.erp.oauth import OAuth2Flow
 from askdiana.erp.pack import _parse_pack, _validate
 from askdiana.erp.source import fetch_raw
-
 from tests.erp.test_credentials import raw_pack
 
 TOKEN_YAML_AUTH = {"token": {"inputs": [{"name": "api_key", "label": "API key", "kind": "secret"}],

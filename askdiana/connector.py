@@ -38,13 +38,18 @@ Usage::
     svc.register_routes(app)
 """
 
-import uuid
 import logging
+import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+import requests
+from flask import jsonify, request
+
+from .client import AskDianaClient
+from .routes import bind_request_client, json_errors, signature_required
 
 if TYPE_CHECKING:
-    from .client import AskDianaClient
     from .app import ExtensionApp
 
 logger = logging.getLogger(__name__)
@@ -79,7 +84,7 @@ class ConnectorService:
     auth_namespace: str = "oauth_tokens"
     store_history: bool = False
 
-    def __init__(self, client: "AskDianaClient", store_history: bool = False):
+    def __init__(self, client: Optional[AskDianaClient], store_history: bool = False):
         """
         Args:
             client: AskDianaClient instance.
@@ -91,30 +96,16 @@ class ConnectorService:
         self.client = client
         self.store_history = store_history
 
-    # ------------------------------------------------------------------ #
-    # Config helpers                                                       #
-    # ------------------------------------------------------------------ #
-
     def get_config_value(self, install_id: str, key: str) -> Any:
-        """Read a single value from the user's extension config.
-
-        Returns ``None`` if the key is not set.
-        """
+        """Read a single value from the user's extension config. Returns ``None`` if the key is not set."""
         return self.client.get_config(install_id, key)
 
     def require_config_value(self, install_id: str, key: str) -> Any:
         """Read a config value, raising ``ValueError`` if missing."""
         value = self.get_config_value(install_id, key)
         if not value:
-            raise ValueError(
-                f"Missing required config '{key}'. "
-                "Update extension settings."
-            )
+            raise ValueError(f"Missing required config '{key}'. Update extension settings.")
         return value
-
-    # ------------------------------------------------------------------ #
-    # OAuth operations (override in subclass)                              #
-    # ------------------------------------------------------------------ #
 
     def get_auth_url(self, install_id: str, redirect_uri: str) -> str:
         """Return the OAuth authorization URL for this provider.
@@ -130,9 +121,7 @@ class ConnectorService:
         """
         raise NotImplementedError("Subclass must implement get_auth_url()")
 
-    def handle_auth_callback(
-        self, install_id: str, code: str, redirect_uri: str
-    ) -> Dict[str, Any]:
+    def handle_auth_callback(self, install_id: str, code: str, redirect_uri: str) -> Dict[str, Any]:
         """Exchange the OAuth authorization code for tokens.
 
         Override in your subclass.  Should store tokens via
@@ -169,10 +158,6 @@ class ConnectorService:
         """
         raise NotImplementedError("Subclass must implement disconnect()")
 
-    # ------------------------------------------------------------------ #
-    # Token storage helpers                                                #
-    # ------------------------------------------------------------------ #
-
     def store_tokens(self, install_id: str, tokens: Dict[str, Any]) -> None:
         """Store OAuth tokens in the extension data store."""
         self.client.set_data(install_id, self.auth_namespace, "tokens", tokens)
@@ -181,21 +166,17 @@ class ConnectorService:
         """Retrieve stored OAuth tokens, or None if not found."""
         try:
             result = self.client.get_data(install_id, self.auth_namespace, "tokens")
-            return result.get("data", {}).get("value")
-        except Exception as exc:
+        except (requests.RequestException, RuntimeError) as exc:
             logger.debug("get_tokens failed for install_id=%s: %s", install_id, exc)
             return None
+        return result.get("data", {}).get("value")
 
     def clear_tokens(self, install_id: str) -> None:
         """Delete stored OAuth tokens."""
         try:
             self.client.delete_data(install_id, self.auth_namespace, "tokens")
-        except Exception as exc:
+        except (requests.RequestException, RuntimeError) as exc:
             logger.debug("clear_tokens failed for install_id=%s: %s", install_id, exc)
-
-    # ------------------------------------------------------------------ #
-    # Route registration                                                   #
-    # ------------------------------------------------------------------ #
 
     def register_routes(self, ext_app: "ExtensionApp", verify_signature: bool = True) -> None:
         """Register all connector API routes on the ExtensionApp.
@@ -215,177 +196,103 @@ class ConnectorService:
                 (or other trusted callers) can invoke these endpoints.
                 Set to ``False`` for local development.
         """
-        from flask import request as flask_request, jsonify as flask_jsonify
-        from functools import wraps
+        route = ext_app.flask.route
+        signed = signature_required(ext_app, verify_signature)
 
-        svc = self
-        _ext_app = ext_app
-
-        def _apply_base_url(data):
-            """If the Ask backend passed askdiana_base_url, update the client.
-
-            Also lazily creates the client if ASKDIANA_BASE_URL was not set at
-            startup — the backend sends it in every proxied request.
-            """
-            base_url = None
-            if isinstance(data, dict):
-                base_url = data.pop("askdiana_base_url", None)
-            if base_url:
-                if svc.client:
-                    svc.client.base_url = base_url.rstrip("/")
-                elif _ext_app and _ext_app._api_key:
-                    from .client import AskDianaClient
-                    svc.client = AskDianaClient(
-                        api_key=_ext_app._api_key,
-                        base_url=base_url.rstrip("/"),
-                        verify_ssl=_ext_app._verify_ssl,
-                    )
-                    _ext_app.client = svc.client
-
-        def _require_signature(f):
-            """Decorator that verifies Bearer token on connector routes."""
-            @wraps(f)
-            def wrapper(*args, **kwargs):
-                if not verify_signature:
-                    return f(*args, **kwargs)
-                try:
-                    _ext_app.verify_request()
-                except Exception as exc:
-                    logger.warning("Bearer token verification failed: %s", exc)
-                    return flask_jsonify({"error": "Unauthorized"}), 401
-                return f(*args, **kwargs)
-            return wrapper
-
-        @ext_app.flask.route("/api/auth/status", methods=["GET"])
-        @_require_signature
+        @route("/api/auth/status", methods=["GET"])
+        @signed
+        @json_errors("Auth status")
         def _auth_status():
-            install_id = flask_request.args.get("install_id")
+            install_id = request.args.get("install_id")
             if not install_id:
-                return flask_jsonify({"error": "install_id required"}), 400
-            try:
-                _apply_base_url(dict(flask_request.args))
-                result = svc.get_auth_status(install_id)
-                result["provider"] = svc.provider_name
-                return flask_jsonify({"success": True, **result}), 200
-            except Exception as e:
-                logger.error("Auth status error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                return jsonify({"error": "install_id required"}), 400
+            bind_request_client(self, ext_app, dict(request.args))
+            result = self.get_auth_status(install_id)
+            result["provider"] = self.provider_name
+            return jsonify({"success": True, **result}), 200
 
-        @ext_app.flask.route("/api/auth/url", methods=["GET"])
-        @_require_signature
+        @route("/api/auth/url", methods=["GET"])
+        @signed
+        @json_errors("Auth URL")
         def _auth_url():
-            install_id = flask_request.args.get("install_id")
-            redirect_uri = flask_request.args.get("redirect_uri", "")
+            install_id = request.args.get("install_id")
+            redirect_uri = request.args.get("redirect_uri", "")
             if not install_id:
-                return flask_jsonify({"error": "install_id required"}), 400
-            try:
-                _apply_base_url(dict(flask_request.args))
-                logger.info("Auth URL request: install_id=%s redirect_uri=%s", install_id, redirect_uri)
-                url = svc.get_auth_url(install_id, redirect_uri)
-                return flask_jsonify({"success": True, "auth_url": url}), 200
-            except Exception as e:
-                logger.error("Auth URL error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                return jsonify({"error": "install_id required"}), 400
+            bind_request_client(self, ext_app, dict(request.args))
+            logger.info("Auth URL request: install_id=%s redirect_uri=%s", install_id, redirect_uri)
+            return jsonify({"success": True, "auth_url": self.get_auth_url(install_id, redirect_uri)}), 200
 
-        @ext_app.flask.route("/api/auth/callback", methods=["POST"])
-        @_require_signature
+        @route("/api/auth/callback", methods=["POST"])
+        @signed
+        @json_errors("Auth callback")
         def _auth_callback():
-            data = flask_request.get_json() or {}
-            _apply_base_url(data)
+            data = request.get_json() or {}
+            bind_request_client(self, ext_app, data)
             install_id = data.get("install_id")
             code = data.get("code")
             redirect_uri = data.get("redirect_uri", "")
             if not install_id or not code:
-                return flask_jsonify({"error": "install_id and code required"}), 400
-            try:
-                logger.info(
-                    "Auth callback: install_id=%s redirect_uri=%s code=%s...",
-                    install_id, redirect_uri, code[:10] if code else "NONE",
-                )
-                # Idempotency: if tokens are already stored (duplicate callback from
-                # multiple postMessage listeners), skip the single-use code exchange
-                # and return the existing connected status.
-                existing = svc.get_tokens(install_id)
-                if existing and existing.get("access_token"):
-                    logger.info(
-                        "Auth callback: tokens already exist for install_id=%s, skipping exchange",
-                        install_id,
-                    )
-                    result = svc.get_auth_status(install_id)
-                    result["provider"] = svc.provider_name
-                    return flask_jsonify({"success": True, **result}), 200
-                result = svc.handle_auth_callback(install_id, code, redirect_uri)
-                return flask_jsonify({"success": True, **result}), 200
-            except Exception as e:
-                logger.error("Auth callback error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                return jsonify({"error": "install_id and code required"}), 400
+            logger.info("Auth callback: install_id=%s redirect_uri=%s code=%s...", install_id, redirect_uri, code[:10])
 
-        @ext_app.flask.route("/api/auth/disconnect", methods=["POST"])
-        @_require_signature
+            # The popup can post the same single-use code twice; a second exchange would fail.
+            existing = self.get_tokens(install_id)
+            if existing and existing.get("access_token"):
+                logger.info("Auth callback: tokens already exist for install_id=%s, skipping exchange", install_id)
+                result = self.get_auth_status(install_id)
+                result["provider"] = self.provider_name
+                return jsonify({"success": True, **result}), 200
+
+            result = self.handle_auth_callback(install_id, code, redirect_uri)
+            return jsonify({"success": True, **result}), 200
+
+        @route("/api/auth/disconnect", methods=["POST"])
+        @signed
+        @json_errors("Disconnect")
         def _auth_disconnect():
-            data = flask_request.get_json() or {}
-            _apply_base_url(data)
+            data = request.get_json() or {}
+            bind_request_client(self, ext_app, data)
             install_id = data.get("install_id")
             if not install_id:
-                return flask_jsonify({"error": "install_id required"}), 400
-            try:
-                result = svc.disconnect(install_id)
-                return flask_jsonify({"success": True, **result}), 200
-            except Exception as e:
-                logger.error("Disconnect error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                return jsonify({"error": "install_id required"}), 400
+            return jsonify({"success": True, **self.disconnect(install_id)}), 200
 
-        @ext_app.flask.route("/api/files", methods=["GET"])
-        @_require_signature
+        @route("/api/files", methods=["GET"])
+        @signed
+        @json_errors("List files")
         def _list_files():
-            install_id = flask_request.args.get("install_id")
+            install_id = request.args.get("install_id")
             if not install_id:
-                return flask_jsonify({"error": "install_id required"}), 400
-            try:
-                _apply_base_url(dict(flask_request.args))
-                result = svc.list_files(
-                    install_id=install_id,
-                    folder_id=flask_request.args.get("folder_id"),
-                    page_token=flask_request.args.get("page_token"),
-                )
-                return flask_jsonify({"success": True, **result}), 200
-            except Exception as e:
-                logger.error("List files error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                return jsonify({"error": "install_id required"}), 400
+            bind_request_client(self, ext_app, dict(request.args))
+            result = self.list_files(
+                install_id=install_id,
+                folder_id=request.args.get("folder_id"),
+                page_token=request.args.get("page_token"),
+            )
+            return jsonify({"success": True, **result}), 200
 
-        @ext_app.flask.route("/api/sync", methods=["POST"])
-        @_require_signature
+        @route("/api/sync", methods=["POST"])
+        @signed
+        @json_errors("Sync")
         def _sync_file():
-            data = flask_request.get_json() or {}
-            _apply_base_url(data)
+            data = request.get_json() or {}
+            bind_request_client(self, ext_app, data)
             install_id = data.get("install_id")
             file_id = data.get("file_id")
             if not install_id or not file_id:
-                return flask_jsonify({"error": "install_id and file_id required"}), 400
-            # Optional progress/cancel fields supplied by the Ask backend
-            upload_id = data.get("upload_id")
-            progress_url = data.get("progress_url")
-            cancel_check_url = data.get("cancel_check_url")
-            progress_bearer_token = data.get("bearer_token")
-            try:
-                result = svc.sync_file(
-                    install_id=install_id,
-                    file_id=file_id,
-                    upload_id=upload_id,
-                    progress_url=progress_url,
-                    cancel_check_url=cancel_check_url,
-                    progress_bearer_token=progress_bearer_token,
-                )
-                # Cancellation is communicated via "cancelled": true in the body.
-                # Always return 200 so callers check the body, not the status code.
-                return flask_jsonify(result), 200
-            except Exception as e:
-                logger.error("Sync error: %s", e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
-
-    # ------------------------------------------------------------------ #
-    # File operations (override in subclass)                               #
-    # ------------------------------------------------------------------ #
+                return jsonify({"error": "install_id and file_id required"}), 400
+            result = self.sync_file(
+                install_id=install_id,
+                file_id=file_id,
+                upload_id=data.get("upload_id"),
+                progress_url=data.get("progress_url"),
+                cancel_check_url=data.get("cancel_check_url"),
+                progress_bearer_token=data.get("bearer_token"),
+            )
+            # Always 200: a cancelled sync is reported as "cancelled": true in the body.
+            return jsonify(result), 200
 
     def list_files(
         self,
@@ -403,11 +310,7 @@ class ConnectorService:
         """
         raise NotImplementedError("Subclass must implement list_files()")
 
-    def download_file(
-        self,
-        file_id: str,
-        **kwargs: Any,
-    ) -> Tuple[bytes, str, str]:
+    def download_file(self, file_id: str, **kwargs: Any) -> Tuple[bytes, str, str]:
         """Download a file from the external source.
 
         Override in your subclass.
@@ -419,10 +322,6 @@ class ConnectorService:
             Tuple of ``(content_bytes, file_name, mime_type)``.
         """
         raise NotImplementedError("Subclass must implement download_file()")
-
-    # ------------------------------------------------------------------ #
-    # Sync workflow                                                        #
-    # ------------------------------------------------------------------ #
 
     def sync_file(
         self,
@@ -466,82 +365,23 @@ class ConnectorService:
             the file asynchronously (HTTP 202).  Returns ``{"cancelled": True}``
             when the user cancelled the sync before the upload started.
         """
-        import requests as _req
-
-        _auth_headers: Dict[str, str] = {}
-        if progress_bearer_token:
-            _auth_headers["Authorization"] = f"Bearer {progress_bearer_token}"
-
-        def _report(percent: int, message: str, fname: str = file_id) -> None:
-            """Push an intermediate progress update to the Ask backend.
-
-            Best-effort: any failure is silently swallowed so progress
-            reporting never blocks or breaks the actual sync.
-            """
-            if not (progress_url and upload_id):
-                return
-            try:
-                _req.post(
-                    progress_url,
-                    json={
-                        "upload_id": upload_id,
-                        "stage": "processing",
-                        "percent": percent,
-                        "message": message,
-                        "file_name": fname,
-                    },
-                    headers=_auth_headers,
-                    timeout=5,
-                )
-            except Exception:
-                pass  # progress is best-effort
-
-        def _is_cancelled() -> bool:
-            """Poll the backend to check if the user cancelled this sync.
-
-            Best-effort: returns False on any network/auth failure so a
-            transient error never silently drops the file.
-            """
-            if not (cancel_check_url and upload_id):
-                return False
-            try:
-                resp = _req.get(
-                    cancel_check_url,
-                    params={"upload_id": upload_id},
-                    headers=_auth_headers,
-                    timeout=5,
-                )
-                if resp.status_code == 200:
-                    return resp.json().get("cancelled", False)
-            except Exception:
-                pass
-            return False
-
+        progress = _SyncProgress(upload_id, progress_url, cancel_check_url, progress_bearer_token)
         file_name = file_id
         try:
-            # 1. Check cancel before starting the (potentially slow) download
-            if _is_cancelled():
+            if progress.is_cancelled():
                 logger.info("Sync cancelled before download: file_id=%s", file_id)
                 return {"success": False, "cancelled": True, "file_name": file_name}
 
-            # 2. Download — pass install_id so subclasses can use it
-            _report(20, "Downloading file...")
+            progress.report(20, "Downloading file...", file_name)
             download_kwargs.setdefault("install_id", install_id)
-            content, file_name, mime_type = self.download_file(
-                file_id, **download_kwargs
-            )
-            logger.info(
-                "Downloaded: %s (%d bytes, %s)",
-                file_name, len(content), mime_type,
-            )
+            content, file_name, mime_type = self.download_file(file_id, **download_kwargs)
+            logger.info("Downloaded: %s (%d bytes, %s)", file_name, len(content), mime_type)
 
-            # 3. Check cancel after download, before sending bytes to the backend
-            if _is_cancelled():
+            if progress.is_cancelled():
                 logger.info("Sync cancelled after download: file=%s", file_name)
                 return {"success": False, "cancelled": True, "file_name": file_name}
 
-            # 4. Upload to Ask DIANA
-            _report(55, f"Uploading {file_name} to Ask DIANA...", file_name)
+            progress.report(55, f"Uploading {file_name} to Ask DIANA...", file_name)
             result = self.client.upload_document(
                 install_id=install_id,
                 file_content=content,
@@ -549,39 +389,30 @@ class ConnectorService:
                 source_type=self.source_type,
                 source_reference=file_id,
             )
-
             if not result.get("success"):
                 raise RuntimeError(result.get("message", "Upload failed"))
 
-            _report(90, "Processing document...", file_name)
+            progress.report(90, "Processing document...", file_name)
 
-            # 5. Record in ask_extensions DB (only if store_history enabled)
+            document = result.get("document")
             if self.store_history:
-                doc_id = (
-                    result.get("document", {}).get("id")
-                    if result.get("document") else None
-                )
                 self._record_sync(
                     install_id=install_id,
                     file_id=file_id,
                     file_name=file_name,
-                    document_id=doc_id,
+                    document_id=document.get("id") if document else None,
                     status="success",
                 )
 
             return {
                 "success": True,
                 "file_name": file_name,
-                # "document" may be None for async (202) backend responses
-                "document": result.get("document"),
-                # upload_id from the backend ingestion job — used by the
-                # backend to poll ingestion progress and surface it to the
-                # frontend even after this sync call returns
+                "document": document,
                 "ingestion_upload_id": result.get("upload_id"),
             }
 
         except Exception as exc:
-            logger.error("Sync error for %s: %s", file_id, exc, exc_info=True)
+            logger.exception("Sync error for %s", file_id)
             if self.store_history:
                 self._record_sync(
                     install_id=install_id,
@@ -593,28 +424,16 @@ class ConnectorService:
                 )
             raise
 
-    def get_sync_history(
-        self,
-        install_id: str,
-    ) -> List[Dict[str, Any]]:
+    def get_sync_history(self, install_id: str) -> List[Dict[str, Any]]:
         """Get sync history for an install, newest first.
 
         Returns:
             List of sync records (dicts with ``file_name``, ``status``,
             ``synced_at``, etc.).
         """
-        result = self.client.list_data(install_id, self.sync_namespace)
-        items = result.get("data", [])
+        items = self.client.list_data(install_id, self.sync_namespace).get("data", [])
         records = [item.get("value", {}) for item in items if item.get("value")]
-        records.sort(
-            key=lambda r: r.get("synced_at", ""),
-            reverse=True,
-        )
-        return records
-
-    # ------------------------------------------------------------------ #
-    # Internals                                                            #
-    # ------------------------------------------------------------------ #
+        return sorted(records, key=lambda r: r.get("synced_at", ""), reverse=True)
 
     def _record_sync(
         self,
@@ -625,8 +444,6 @@ class ConnectorService:
         status: str,
         error_message: Optional[str] = None,
     ) -> None:
-        """Store a sync record in the extensions KV store."""
-        sync_id = str(uuid.uuid4())
         record: Dict[str, Any] = {
             "source_file_id": file_id,
             "file_name": file_name,
@@ -637,9 +454,59 @@ class ConnectorService:
         if error_message:
             record["error_message"] = error_message
         try:
-            self.client.set_data(install_id, self.sync_namespace, sync_id, record)
-        except Exception as exc:
+            self.client.set_data(install_id, self.sync_namespace, str(uuid.uuid4()), record)
+        except (requests.RequestException, RuntimeError) as exc:
             logger.warning(
                 "Failed to record sync history for install_id=%s file_id=%s: %s",
                 install_id, file_id, exc,
             )
+
+
+class _SyncProgress:
+    """Best-effort progress and cancel checks against the Ask backend; failures never stop a sync."""
+
+    def __init__(
+        self,
+        upload_id: Optional[str],
+        progress_url: Optional[str],
+        cancel_check_url: Optional[str],
+        bearer_token: Optional[str],
+    ):
+        self.upload_id = upload_id
+        self.progress_url = progress_url
+        self.cancel_check_url = cancel_check_url
+        self.headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else {}
+
+    def report(self, percent: int, message: str, file_name: str) -> None:
+        if not (self.progress_url and self.upload_id):
+            return
+        try:
+            requests.post(
+                self.progress_url,
+                json={
+                    "upload_id": self.upload_id,
+                    "stage": "processing",
+                    "percent": percent,
+                    "message": message,
+                    "file_name": file_name,
+                },
+                headers=self.headers,
+                timeout=5,
+            )
+        except requests.RequestException:
+            logger.debug("Progress update failed for upload_id=%s", self.upload_id)
+
+    def is_cancelled(self) -> bool:
+        if not (self.cancel_check_url and self.upload_id):
+            return False
+        try:
+            response = requests.get(
+                self.cancel_check_url,
+                params={"upload_id": self.upload_id},
+                headers=self.headers,
+                timeout=5,
+            )
+            data = response.json() if response.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return False
+        return bool(isinstance(data, dict) and data.get("cancelled", False))

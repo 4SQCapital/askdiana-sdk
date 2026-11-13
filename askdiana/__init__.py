@@ -1,8 +1,6 @@
 """Ask DIANA Extension SDK."""
 
-from .chat import ChatService
 from .client import AskDianaClient
-from .connector import ConnectorService
 from .context import ContextError, Persona, RequestContext, verify_context
 from .models import (
     BooleanField,
@@ -23,14 +21,10 @@ from .webhooks import WebhookVerificationError, verify_bearer_token, verify_webh
 __all__ = [
     "AskDianaClient",
     "BooleanField",
-    "ChatService",
-    "ConnectorService",
     "ContextError",
     "DateField",
     "DateTimeField",
-    # Models
     "ExtModel",
-    # Services
     "ExtensionService",
     "Field",
     "FloatField",
@@ -43,22 +37,25 @@ __all__ = [
     "WebhookVerificationError",
     "register_all_models",
     "verify_bearer_token",
-    # Who is using the extension, in which persona
     "verify_context",
-    "verify_webhook",  # deprecated — use verify_bearer_token
+    "verify_webhook",
 ]
 
-# Flask-dependent imports (optional — requires `pip install askdiana[app]`)
+# The web layer needs Flask: pip install askdiana[app]
 try:
     from .app import ExtensionApp
+    from .chat import ChatService
+    from .connector import ConnectorService
     from .controller import install_id_required, webhook_required
-
+except ImportError:
+    pass
+else:
     __all__ += [
+        "ChatService",
+        "ConnectorService",
         "ExtensionApp",
         "install_id_required",
         "webhook_required",
     ]
-except ImportError:
-    pass
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

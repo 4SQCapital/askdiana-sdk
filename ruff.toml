@@ -1,0 +1,14 @@
+target-version = "py38"
+line-length = 120
+extend-exclude = ["askdiana.egg-info", "build", "ui", "askdiana/data"]
+
+[lint]
+select = ["E", "W", "F", "I", "B", "BLE", "UP", "SIM", "RET", "ERA", "PLC0415"]
+ignore = ["UP006", "UP007", "UP035", "UP045"]
+
+[lint.per-file-ignores]
+"tests/**" = ["PLC0415"]
+"askdiana/erp/prompts.py" = ["E501"]
+
+[lint.isort]
+known-first-party = ["askdiana"]

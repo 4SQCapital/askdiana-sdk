@@ -11,16 +11,16 @@ answers show up as formatted cards/tables instead of plain text.
 import json
 import logging
 
-from askdiana import ChatService
-
 from analytics_data import (
-    KPIS,
-    REVENUE_SERIES,
     CATEGORY_BREAKDOWN,
-    TOP_PRODUCTS,
     GOALS,
+    KPIS,
     RECENT_TRANSACTIONS,
+    REVENUE_SERIES,
+    TOP_PRODUCTS,
 )
+
+from askdiana import ChatService
 
 logger = logging.getLogger(__name__)
 
