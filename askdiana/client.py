@@ -311,6 +311,26 @@ class AskDianaClient:
         """
         return self._request("GET", f"/projects/{project_id}/members", install_id)
 
+    def list_personas(self, install_id: str) -> Dict[str, Any]:
+        """The personas the installing user belongs to, and which one they
+        work in now. Pass an id to :meth:`list_persona_members` to see who is
+        in it.
+
+        Requires scope: ``personas:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "current": "...",        # the active persona's id, or null
+                "personas": [
+                    {"id": "...", "name": "...", "kind": "admin_managed",
+                     "is_default": false, "current": true}
+                ]
+            }
+        """
+        return self._request("GET", "/personas", install_id)
+
     def list_persona_members(self, install_id: str, persona_id: str = "current") -> Dict[str, Any]:
         """People in a persona. ``"current"`` is the persona the user works in
         now; another persona must be one the user belongs to.
