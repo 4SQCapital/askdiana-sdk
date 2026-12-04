@@ -2,6 +2,7 @@
   "name": "__NAME__",
   "slug": "__SLUG__",
   "version": "1.0.0",
+  "contract": "1",
   "type": "visualization",
   "description": "TODO: describe what __NAME__ data this extension reads. Connect your own account (read-only) for live data, or explore sample data.",
   "short_description": "__NAME__ data",

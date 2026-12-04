@@ -130,8 +130,12 @@ class AskDianaClient:
         install_id: str,
         limit: int = 50,
         offset: int = 0,
+        mine: bool = False,
     ) -> Dict[str, Any]:
-        """List documents for the installing user.
+        """List documents the installing user can read: their own, ones shared
+        with Everyone, and ones shared with their teams and projects (only the
+        persona's documents while they work in a persona). ``mine=True`` lists
+        only their own uploads.
 
         Requires scope: ``documents:read``
 
@@ -141,14 +145,15 @@ class AskDianaClient:
                 "success": true,
                 "documents": [
                     {"id": "...", "file_name": "...", "file_type": "...",
-                     "file_size": 12345, "created_at": "..."}
+                     "file_size": 12345, "created_at": "...",
+                     "mine": true, "shared_with_everyone": false}
                 ]
             }
         """
-        return self._request(
-            "GET", "/documents", install_id,
-            params={"limit": limit, "offset": offset},
-        )
+        params: Dict[str, Any] = {"limit": limit, "offset": offset}
+        if mine:
+            params["mine"] = 1
+        return self._request("GET", "/documents", install_id, params=params)
 
     def list_chats(
         self,
@@ -281,6 +286,83 @@ class AskDianaClient:
             "GET", f"/teams/{team_id}/documents", install_id,
             params={"limit": limit, "offset": offset},
         )
+
+    def list_team_members(self, install_id: str, team_id: str) -> Dict[str, Any]:
+        """People in a team the installing user belongs to.
+
+        Requires scopes: ``teams:read`` and ``members:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "team": {"id": "...", "name": "..."},
+                "members": [{"id": "...", "name": "...", "email": "...", "role": "member"}]
+            }
+        """
+        return self._request("GET", f"/teams/{team_id}/members", install_id)
+
+    def list_project_members(self, install_id: str, project_id: str) -> Dict[str, Any]:
+        """People in a project the installing user belongs to.
+
+        Requires scopes: ``projects:read`` and ``members:read``
+
+        Returns the same shape as :meth:`list_team_members`, with ``project``.
+        """
+        return self._request("GET", f"/projects/{project_id}/members", install_id)
+
+    def list_persona_members(self, install_id: str, persona_id: str = "current") -> Dict[str, Any]:
+        """People in a persona. ``"current"`` is the persona the user works in
+        now; another persona must be one the user belongs to.
+
+        Requires scope: ``members:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "persona": {"id": "...", "name": "..."},
+                "members": [{"id": "...", "name": "...", "email": "...", "role": null}]
+            }
+        """
+        return self._request("GET", f"/personas/{persona_id}/members", install_id)
+
+    def notify(
+        self,
+        install_id: str,
+        title: str,
+        user_ids: Optional[List[str]] = None,
+        emails: Optional[List[str]] = None,
+        message: Optional[str] = None,
+        link_params: Optional[Dict[str, Any]] = None,
+        email: bool = False,
+    ) -> Dict[str, Any]:
+        """Put a notification in the bell of people in the user's organization,
+        and with ``email=True`` email them too.
+
+        Clicking it opens your extension in Ask DIANA; ``link_params`` (e.g.
+        ``{"post": "123"}``) are added to your UI page's URL so you can show
+        the right item. The title is shown as "<Extension name>: <title>".
+        Limits: 50 recipients per call, 300 an hour per install, title 120
+        characters, message 1000. Recipients outside the organization are
+        returned in ``unknown`` and not notified.
+
+        Requires scope: ``notifications:send``
+
+        Returns::
+
+            {"success": true, "notified": 1, "emailed": 1, "unknown": []}
+        """
+        body: Dict[str, Any] = {"title": title, "email": email}
+        if user_ids:
+            body["user_ids"] = user_ids
+        if emails:
+            body["emails"] = emails
+        if message:
+            body["message"] = message
+        if link_params:
+            body["link_params"] = link_params
+        return self._request("POST", "/notifications", install_id, json_body=body)
 
     def get_install_info(self, install_id: str) -> Dict[str, Any]:
         """Get install metadata (scopes, config, status).

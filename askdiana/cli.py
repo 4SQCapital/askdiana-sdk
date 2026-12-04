@@ -39,11 +39,16 @@ from dotenv import load_dotenv
 from .client import AskDianaClient
 from .discovery import discover_models
 
+_GLOBAL_DIR = os.path.join(os.path.expanduser("~"), ".askdiana")
+_GLOBAL_CONFIG = os.path.join(_GLOBAL_DIR, "config.json")
+_BUILTIN_INSTANCES = {"saas": {"url": "https://app.askdiana.ai"}}
+
 _CONFIG_FILE = ".askdiana.json"
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 _FALSEY = ("false", "0", "no")
 _PACKAGE_MANAGERS = ("npm", "pnpm", "yarn", "bun")
 _REQUIRED_PROJECT_FILES = ("app.py", "requirements.txt", "manifest.json")
+SUPPORTED_CONTRACTS = ("1",)
 _RELAY_TIMEOUT = 600  # Matches CHAT_RESPOND_TIMEOUT and INVOKE_TIMEOUT on the platform.
 
 ERP_TEMPLATE_DIR = os.path.join(_DATA_DIR, "erp_template")
@@ -83,7 +88,7 @@ def on_uninstall():
 
 
 if __name__ == "__main__":
-    app.run(port=int(os.environ.get("PORT", 5000)), debug=True)
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=os.environ.get("FLASK_DEBUG") == "1")
 '''
 
 APP_TEMPLATE_REACT = '''"""
@@ -131,14 +136,15 @@ def on_uninstall():
 
 
 if __name__ == "__main__":
-    app.run(port=int(os.environ.get("PORT", 5000)), debug=True)
+    app.run(port=int(os.environ.get("PORT", 5000)), debug=os.environ.get("FLASK_DEBUG") == "1")
 '''
 
 MANIFEST_TEMPLATE_SCHEMA = """{
   "name": "%(name)s",
   "slug": "%(slug)s",
   "version": "1.0.0",
-  "type": "tool",
+  "contract": "1",
+  "type": "processor",
   "description": "TODO: describe your extension",
   "short_description": "TODO: short description",
   "permissions": [],
@@ -166,7 +172,8 @@ MANIFEST_TEMPLATE_REACT = """{
   "name": "%(name)s",
   "slug": "%(slug)s",
   "version": "1.0.0",
-  "type": "tool",
+  "contract": "1",
+  "type": "processor",
   "description": "TODO: describe your extension",
   "short_description": "TODO: short description",
   "permissions": [],
@@ -498,6 +505,59 @@ def _verify_ssl(config: dict) -> bool:
     return from_env not in _FALSEY and from_config not in _FALSEY
 
 
+def _load_global_config() -> dict:
+    try:
+        with open(_GLOBAL_CONFIG, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("default", "saas")
+    data.setdefault("instances", {})
+    return data
+
+
+def _save_global_config(data: dict) -> None:
+    os.makedirs(_GLOBAL_DIR, exist_ok=True)
+    with open(_GLOBAL_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def _all_instances(gcfg: dict) -> dict:
+    return {**_BUILTIN_INSTANCES, **gcfg["instances"]}
+
+
+def _resolve_platform(config: dict, instance_name: Optional[str] = None) -> Tuple[str, bool, str]:
+    gcfg = _load_global_config()
+    instances = _all_instances(gcfg)
+
+    def named(name: str, source: str):
+        if name not in instances:
+            known = ", ".join(sorted(instances))
+            _fail(f"unknown instance '{name}' (known: {known}). Add it with: askdiana instance add {name} <url>")
+        inst = instances[name]
+        return inst["url"], inst.get("verify_ssl", True), source
+
+    name = instance_name or os.environ.get("ASKDIANA_INSTANCE", "")
+    env_url = os.environ.get("ASKDIANA_PLATFORM_URL", "")
+
+    if name:
+        url, verify, source = named(name, f"instance '{name}'")
+    elif env_url:
+        url, verify, source = env_url, True, "ASKDIANA_PLATFORM_URL"
+    elif config.get("instance"):
+        url, verify, source = named(config["instance"], f"instance '{config['instance']}' ({_CONFIG_FILE})")
+    elif config.get("platform_url"):
+        url, verify, source = config["platform_url"], True, f"platform_url in {_CONFIG_FILE}"
+    else:
+        default = gcfg["default"] if gcfg["default"] in instances else "saas"
+        url, verify, source = named(default, f"default instance '{default}'")
+
+    return url.rstrip("/"), verify and _verify_ssl(config), source
+
+
 def _json_body(response: requests.Response) -> dict:
     try:
         data = response.json()
@@ -589,7 +649,6 @@ def cmd_init(args):
     _write(os.path.join(base, ".env.example"), ENV_TEMPLATE)
     _write(os.path.join(base, "requirements.txt"), "askdiana\nflask\npython-dotenv\nrequests\n")
     _write(os.path.join(base, ".gitignore"), GITIGNORE_REACT if react else GITIGNORE_DEFAULT)
-    _write(os.path.join(base, _CONFIG_FILE), json.dumps({"platform_url": "https://app.askdiana.ai"}, indent=2) + "\n")
 
     if react:
         _scaffold_react_views(base, name, slug)
@@ -661,7 +720,6 @@ def _init_erp(base: str, name: str, slug: str, color: Optional[str]) -> None:
         with open(dest, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
     shutil.copy2(tarballs[-1], os.path.join(base, values["__TGZ__"]))
-    _write(os.path.join(base, _CONFIG_FILE), json.dumps({"platform_url": "https://app.askdiana.ai"}, indent=2) + "\n")
 
     print(f"\nCreated ERP connector project: {name}/")
     print(f"  cd {name}")
@@ -677,7 +735,9 @@ def _forward_to_local(port: int, api_key: str, incoming: dict) -> Tuple[dict, in
     try:
         response = requests.request(
             method=incoming.get("method", "POST"),
-            url=f"http://localhost:{port}{incoming.get('path', '/api/chat')}",
+            # 127.0.0.1, not localhost: on Windows, localhost tries IPv6 first and Flask only
+            # listens on IPv4, which costs ~2 s per request.
+            url=f"http://127.0.0.1:{port}{incoming.get('path', '/api/chat')}",
             json=incoming.get("body", {}),
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=_RELAY_TIMEOUT,
@@ -727,6 +787,18 @@ def _relay_ws_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool)
     def on_open(ws):
         connected.set()
 
+    send_lock = threading.Lock()
+
+    def forward(ws, incoming):
+        """Runs on its own thread so a slow request never blocks others."""
+        body, status = _forward_to_local(port, api_key, incoming)
+        reply = {"type": "response", "request_id": incoming.get("request_id"), "body": body, "status": status}
+        try:
+            with send_lock:
+                ws.send(json.dumps(reply))
+        except websocket.WebSocketException as e:
+            print(f"  Relay WS: could not send reply ({e}); the platform will report a timeout.", file=sys.stderr)
+
     def on_message(ws, message):
         try:
             incoming = json.loads(message)
@@ -734,9 +806,7 @@ def _relay_ws_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool)
             return
         if not isinstance(incoming, dict) or incoming.get("type") != "request":
             return
-        body, status = _forward_to_local(port, api_key, incoming)
-        reply = {"type": "response", "request_id": incoming.get("request_id"), "body": body, "status": status}
-        ws.send(json.dumps(reply))
+        threading.Thread(target=forward, args=(ws, incoming), daemon=True).start()
 
     def on_error(ws, error):
         print(f"  Relay WS error: {error}", file=sys.stderr)
@@ -749,7 +819,8 @@ def _relay_ws_loop(platform_url: str, api_key: str, port: int, verify_ssl: bool)
         on_error=on_error,
     )
     sslopt = None if verify_ssl else {"cert_reqs": ssl.CERT_NONE}
-    threading.Thread(target=app.run_forever, kwargs={"sslopt": sslopt, "ping_interval": 25}, daemon=True).start()
+    run_options = {"sslopt": sslopt, "ping_interval": 25, "reconnect": 5}
+    threading.Thread(target=app.run_forever, kwargs=run_options, daemon=True).start()
     return connected.wait(timeout=5)
 
 
@@ -816,7 +887,8 @@ def _register(platform_url: str, api_key: str, webhook_url: str, manifest: Optio
         print(f"  Warning: could not reach platform: {e}", file=sys.stderr)
         return False
     if response.status_code != 200:
-        print(f"  Warning: registration failed ({response.status_code}): {response.text[:200]}", file=sys.stderr)
+        message = _json_body(response).get("message") or response.text[:200]
+        print(f"  Warning: registration failed ({response.status_code}): {message}", file=sys.stderr)
         return False
     print(f"  Registered! version_id={_json_body(response).get('version_id', 'unknown')}")
     return True
@@ -825,7 +897,7 @@ def _register(platform_url: str, api_key: str, webhook_url: str, manifest: Optio
 def cmd_dev(args):
     """Register with the platform and run the extension locally.
 
-    Needs ASKDIANA_API_KEY in .env and platform_url in .askdiana.json; the API key identifies the extension.
+    Needs ASKDIANA_API_KEY in .env; the API key identifies the extension and its workspace.
     """
     _load_env()
     config = _load_project_config()
@@ -838,14 +910,12 @@ def cmd_dev(args):
             print(f"Port {port} is in use (another extension?), using {free} instead.")
             port = free
 
-    platform_url = config.get("platform_url", "").rstrip("/")
+    platform_url, verify_ssl, source = _resolve_platform(config, args.instance)
+    print(f"AskDiana: {platform_url}  ({source})")
     api_key = os.environ.get("ASKDIANA_API_KEY", "")
-    verify_ssl = _verify_ssl(config)
 
     if not api_key:
         _fail("ASKDIANA_API_KEY is required in .env")
-    if not platform_url:
-        _fail(f"platform_url is required in {_CONFIG_FILE}")
     if not verify_ssl:
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -863,7 +933,8 @@ def cmd_dev(args):
     if not os.path.exists(os.path.join(os.getcwd(), "app.py")):
         _fail(f"app.py not found in {os.getcwd()}")
 
-    env = {**os.environ, "PORT": str(port)}
+    # Debugger and auto-reload locally only; templates read FLASK_DEBUG so packages ship without them.
+    env = {"FLASK_DEBUG": "1", **os.environ, "PORT": str(port)}
     if not env.get("ASKDIANA_BASE_URL"):
         env["ASKDIANA_BASE_URL"] = platform_url
     if not verify_ssl:
@@ -1084,12 +1155,10 @@ def _cmd_db_push(args) -> None:
     install_id = args.install_id or os.environ.get("ASKDIANA_INSTALL_ID", "")
     version = args.version or "1.0.0"
     api_key = os.environ.get("ASKDIANA_API_KEY", "")
-    base_url = config.get("platform_url", "")
+    base_url, verify_ssl, _source = _resolve_platform(config, args.instance)
 
     if not api_key:
         _fail("ASKDIANA_API_KEY environment variable is required.")
-    if not base_url:
-        _fail(f"platform_url is required in {_CONFIG_FILE}")
     if not install_id:
         _fail("--install-id is required (or set ASKDIANA_INSTALL_ID).")
 
@@ -1101,7 +1170,7 @@ def _cmd_db_push(args) -> None:
         sys.exit(1)
 
     print(f"Pushing {len(models)} model(s) to {base_url} ...")
-    client = AskDianaClient(api_key=api_key, base_url=base_url)
+    client = AskDianaClient(api_key=api_key, base_url=base_url, verify_ssl=verify_ssl)
 
     try:
         registered = client.register_schema(install_id, version, schema)
@@ -1130,6 +1199,15 @@ def _check_project_files(project_dir: str) -> None:
         sys.exit(1)
 
 
+def _check_contract(manifest: dict) -> None:
+    contract = manifest.get("contract")
+    if contract is None:
+        print('Warning: manifest.json has no "contract"; assuming "1". Add "contract": "1".', file=sys.stderr)
+        return
+    if str(contract) not in SUPPORTED_CONTRACTS:
+        _fail(f'manifest.json contract "{contract}" is not supported by this SDK ({", ".join(SUPPORTED_CONTRACTS)}).')
+
+
 def _zip_project(project_dir: str, output: str) -> int:
     """Zip the project, leaving out secrets, caches and the archive itself. Returns the file count."""
     output_path = os.path.abspath(output)
@@ -1153,6 +1231,7 @@ def cmd_package(args):
     cwd = os.getcwd()
     _check_project_files(cwd)
     manifest = _read_manifest(cwd)
+    _check_contract(manifest)
     slug = manifest.get("slug", os.path.basename(cwd))
     version = manifest.get("version", "1.0.0")
     output = args.output or f"extension-{slug}-{version}.zip"
@@ -1169,23 +1248,23 @@ def cmd_package(args):
 def cmd_deploy(args):
     """Package the project and upload it for platform-hosted deployment.
 
-    Needs ASKDIANA_API_KEY in .env and platform_url in .askdiana.json; the extension is
-    identified by the slug and version in manifest.json.
+    Needs ASKDIANA_API_KEY in .env; the extension is identified by the slug and version in manifest.json.
     """
     _load_env()
     config = _load_project_config()
     api_key = os.environ.get("ASKDIANA_API_KEY", "")
-    base_url = (config.get("platform_url", "") or os.environ.get("ASKDIANA_UPLOAD_URL", "")).rstrip("/")
-    verify_ssl = _verify_ssl(config)
+    base_url, verify_ssl, source = _resolve_platform(config, args.instance)
+    if os.environ.get("ASKDIANA_UPLOAD_URL"):
+        base_url, source = os.environ["ASKDIANA_UPLOAD_URL"].rstrip("/"), "ASKDIANA_UPLOAD_URL"
+    print(f"AskDiana: {base_url}  ({source})")
 
     if not api_key:
         _fail("ASKDIANA_API_KEY is required in .env")
-    if not base_url:
-        _fail(f"platform_url is required in {_CONFIG_FILE}")
 
     cwd = os.getcwd()
     _check_project_files(cwd)
     manifest = _read_manifest(cwd)
+    _check_contract(manifest)
     slug = manifest.get("slug", os.path.basename(cwd))
     version = manifest.get("version", "1.0.0")
     package_name = f"extension-{slug}-{version}.zip"
@@ -1226,6 +1305,77 @@ def cmd_deploy(args):
     print("  4. When it is running, your extension shows in the marketplace")
 
 
+def cmd_instance(args):
+    gcfg = _load_global_config()
+    instances = _all_instances(gcfg)
+    action = args.instance_command
+
+    if action == "list":
+        for name in sorted(instances):
+            inst = instances[name]
+            mark = "*" if name == gcfg["default"] else " "
+            note = "  (TLS not verified)" if inst.get("verify_ssl") is False else ""
+            print(f" {mark} {name:<12} {inst['url']}{note}")
+        return
+
+    if action == "add":
+        url = args.url.rstrip("/")
+        if not url.startswith(("https://", "http://")):
+            _fail("URL must start with https:// (or http:// for local)")
+        entry = {"url": url}
+        if args.insecure:
+            entry["verify_ssl"] = False
+        gcfg["instances"][args.name] = entry
+        _save_global_config(gcfg)
+        print(f"Added '{args.name}' -> {url}. Use it with: askdiana instance use {args.name}")
+        return
+
+    if action == "use":
+        if args.name not in instances:
+            _fail(f"unknown instance '{args.name}'. See: askdiana instance list")
+        gcfg["default"] = args.name
+        _save_global_config(gcfg)
+        print(f"Default instance: {args.name} ({instances[args.name]['url']})")
+        return
+
+    if action == "remove":
+        if args.name in _BUILTIN_INSTANCES:
+            _fail(f"'{args.name}' is built in and can't be removed.")
+        if gcfg["instances"].pop(args.name, None) is None:
+            _fail(f"unknown instance '{args.name}'.")
+        if gcfg["default"] == args.name:
+            gcfg["default"] = "saas"
+        _save_global_config(gcfg)
+        print(f"Removed '{args.name}'.")
+        return
+
+    if action == "check":
+        _load_env()
+        url, verify_ssl, source = _resolve_platform(_load_project_config(), args.name)
+        print(f"AskDiana: {url}  ({source})")
+        api_key = os.environ.get("ASKDIANA_API_KEY", "")
+        if not api_key:
+            print("No ASKDIANA_API_KEY in .env here, so only the URL was checked.")
+            return
+        try:
+            r = requests.get(f"{url}/api/ext/whoami", headers={"X-API-Key": api_key}, timeout=15, verify=verify_ssl)
+        except requests.RequestException as e:
+            _fail(f"could not reach {url}: {e}")
+        if r.status_code == 404:
+            _fail(f"{url} answered, but its AskDiana is older than this SDK and can't check instances yet.")
+        if r.status_code in (401, 403):
+            _fail(f"{url} doesn't accept this ASKDIANA_API_KEY. Use the key from this instance's developer portal.")
+        if r.status_code != 200:
+            _fail(f"{r.status_code} from {url}: {r.text[:200]}")
+        data = _json_body(r)
+        ext = data.get("extension") or {}
+        dev = data.get("developer") or {}
+        print(f"  Extension: {ext.get('name', '-')} ({ext.get('slug', '-')})")
+        print(f"  Developer: {dev.get('email', '-')}")
+        print(f"  Workspace: {data.get('workspace') or '-'}")
+        return
+
+
 def main():
     parser = argparse.ArgumentParser(prog="askdiana", description="Ask DIANA Extension SDK CLI")
     sub = parser.add_subparsers(dest="command")
@@ -1252,6 +1402,7 @@ def main():
 
     dev_p = sub.add_parser("dev", help="Register with platform and start local dev server")
     dev_p.add_argument("--port", type=int, default=None, help="Port to run on (default: $PORT from .env, else 5000)")
+    dev_p.add_argument("--instance", help="AskDiana instance name (see: askdiana instance list)")
 
     scaffold_p = sub.add_parser("scaffold", help="Generate a model, service, or controller")
     scaffold_p.add_argument("kind", choices=["model", "service", "controller"])
@@ -1265,11 +1416,28 @@ def main():
     )
     db_p.add_argument("--install-id", help="Install UUID (or set ASKDIANA_INSTALL_ID)")
     db_p.add_argument("--version", default="1.0.0", help="Extension version (default: 1.0.0)")
+    db_p.add_argument("--instance", help="AskDiana instance name (see: askdiana instance list)")
 
     pkg_p = sub.add_parser("package", help="Create a deployable zip package")
     pkg_p.add_argument("-o", "--output", help="Output filename (default: extension-<slug>-<version>.zip)")
 
-    sub.add_parser("deploy", help="Package and upload for platform-hosted deployment")
+    deploy_p = sub.add_parser("deploy", help="Package and upload for platform-hosted deployment")
+    deploy_p.add_argument("--instance", help="AskDiana instance name (see: askdiana instance list)")
+
+    inst_p = sub.add_parser("instance", help="Choose which AskDiana (SaaS, on-prem, local) the CLI talks to")
+    inst_sub = inst_p.add_subparsers(dest="instance_command")
+    inst_sub.required = True
+    inst_sub.add_parser("list", help="List instances (* = default)")
+    add_p = inst_sub.add_parser("add", help="Add an instance")
+    add_p.add_argument("name")
+    add_p.add_argument("url")
+    add_p.add_argument("--insecure", action="store_true", help="Skip TLS verification (self-signed test servers)")
+    use_p = inst_sub.add_parser("use", help="Make an instance the default")
+    use_p.add_argument("name")
+    rm_p = inst_sub.add_parser("remove", help="Remove an instance")
+    rm_p.add_argument("name")
+    chk_p = inst_sub.add_parser("check", help="Show which instance, extension and workspace this folder uses")
+    chk_p.add_argument("name", nargs="?", default=None)
 
     args = parser.parse_args()
     commands = {
@@ -1279,6 +1447,7 @@ def main():
         "db": cmd_db,
         "package": cmd_package,
         "deploy": cmd_deploy,
+        "instance": cmd_instance,
     }
     command = commands.get(args.command)
     if command is None:
