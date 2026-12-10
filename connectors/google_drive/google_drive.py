@@ -5,9 +5,10 @@ Provides functions for OAuth flow, file listing, and file downloading
 from Google Drive using user-authorized access tokens.
 """
 
-import requests
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
+
+import requests
 
 _API_TIMEOUT = 30        # metadata, OAuth, list operations
 _DOWNLOAD_TIMEOUT = 300  # content download — 5 min for large files
@@ -34,10 +35,6 @@ SUPPORTED_MIME_TYPES = [
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 ]
 
-
-# ------------------------------------------------------------------ #
-# OAuth helpers                                                        #
-# ------------------------------------------------------------------ #
 
 def build_auth_url(client_id: str, redirect_uri: str, state: str = "") -> str:
     """Build the Google OAuth2 authorization URL."""
@@ -104,13 +101,9 @@ def revoke_token(token: str) -> bool:
     try:
         resp = requests.post(GOOGLE_REVOKE_URL, params={"token": token}, timeout=_API_TIMEOUT)
         return resp.status_code == 200
-    except Exception:
+    except requests.RequestException:
         return False
 
-
-# ------------------------------------------------------------------ #
-# Drive file operations                                                #
-# ------------------------------------------------------------------ #
 
 def list_files(
     access_token: str,
@@ -122,7 +115,6 @@ def list_files(
     mime_query = " or ".join(f"mimeType='{mt}'" for mt in SUPPORTED_MIME_TYPES)
 
     if folder_id:
-        # Inside a folder: show its direct children (files + sub-folders)
         folder_mime = f"({mime_query} or mimeType='application/vnd.google-apps.folder')"
         query = f"'{folder_id}' in parents and {folder_mime} and trashed=false"
     else:
@@ -156,7 +148,6 @@ def download_file(access_token: str, file_id: str) -> Tuple[bytes, str, str]:
     """Download a file from Google Drive using an access token."""
     headers = {"Authorization": f"Bearer {access_token}"}
 
-    # Get metadata
     meta_resp = requests.get(
         f"{GOOGLE_DRIVE_FILES_URL}/{file_id}",
         params={"fields": "name,mimeType,size"},
@@ -166,7 +157,6 @@ def download_file(access_token: str, file_id: str) -> Tuple[bytes, str, str]:
     meta_resp.raise_for_status()
     metadata = meta_resp.json()
 
-    # Download content
     content_resp = requests.get(
         f"{GOOGLE_DRIVE_FILES_URL}/{file_id}",
         params={"alt": "media"},

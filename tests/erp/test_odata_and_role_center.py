@@ -9,7 +9,6 @@ from askdiana.erp.oauth import OAuth2Flow
 from askdiana.erp.pack import _parse_pack, _validate
 from askdiana.erp.session import Session
 from askdiana.erp.source import fetch_raw
-
 from tests.erp.test_credentials import raw_pack
 from tests.erp.test_query_paging_and_derive import TOKEN_YAML_AUTH, Response, jwt
 
@@ -176,6 +175,7 @@ class TestRoleCenterParts(unittest.TestCase):
 class TestDateTokens(unittest.TestCase):
     def test_tokens(self):
         from datetime import date
+
         from askdiana.erp.mapping import date_token
         today = date(2026, 10, 2)
         self.assertEqual(date_token("@today", today), "2026-10-02")

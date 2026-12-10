@@ -2,7 +2,7 @@
 Note model.
 """
 
-from askdiana import ExtModel, StringField, TextField, DateTimeField, BooleanField
+from askdiana import BooleanField, DateTimeField, ExtModel, StringField, TextField
 
 
 class Note(ExtModel):

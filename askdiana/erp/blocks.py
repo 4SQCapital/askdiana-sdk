@@ -28,7 +28,9 @@ def build_blocks(pack: Pack, answer: Answer) -> list[dict]:
         blocks.append({"type": "text", "style": "heading", "content": headline})
     if _real(summary):
         blocks.append({"type": "text", "content": summary})
-    kpi_rows = [[k.get("label", ""), f"{k.get('value', '')}{_delta(k.get('delta'))}"] for k in kpis if _real(k.get("value"))]
+    kpi_rows = [
+        [k.get("label", ""), f"{k.get('value', '')}{_delta(k.get('delta'))}"] for k in kpis if _real(k.get("value"))
+    ]
     if kpi_rows:
         blocks.append({"type": "table", "headers": ["Metric", "Value"], "rows": kpi_rows})
     findings = [f for f in presentation.get("key_findings") or [] if _real(f)]
@@ -48,7 +50,6 @@ def build_blocks(pack: Pack, answer: Answer) -> list[dict]:
     return blocks
 
 
-# ------------------------------------------------------------------ pieces
 
 def _real(value: Any) -> bool:
     return bool(value) and not C.PLACEHOLDER_RE.search(str(value))
@@ -128,7 +129,7 @@ def _charts(pack: Pack, presentation: dict, data: dict) -> list[dict]:
         if series:
             blocks.append({"type": "chart", "chart_type": spec.get("chart_type", C.CHART_BAR),
                         "title": spec.get("title", ""), "value_format": _presenter_format(pack, spec),
-                        "data": [{"label": l, "value": v} for l, v in series]})
+                        "data": [{"label": label, "value": value} for label, value in series]})
     if blocks:
         return blocks
     for name in pack.assistant.fallback_charts:
@@ -136,8 +137,9 @@ def _charts(pack: Pack, presentation: dict, data: dict) -> list[dict]:
         rows = data.get(chart.entity)
         series = pack_series(chart, rows) if rows else []
         if len(series) >= C.MIN_CHAT_CHART_GROUPS:
+            points = [{"label": label, "value": value} for label, value in series]
             return [{"type": "chart", "chart_type": C.CHART_BAR, "title": chart.title,
-                    "value_format": chart.value_format, "data": [{"label": l, "value": v} for l, v in series]}]
+                    "value_format": chart.value_format, "data": points}]
     return []
 
 

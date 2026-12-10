@@ -5,19 +5,18 @@ Extends ``ConnectorService`` to provide Dropbox file listing
 and syncing via OAuth2 (user authorizes their Dropbox account).
 """
 
-import os
 import logging
+import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from askdiana import ConnectorService
-
 import dropbox_api
+
+from askdiana import ConnectorService
 
 logger = logging.getLogger(__name__)
 
-DROPBOX_CLIENT_ID = os.environ.get("DROPBOX_CLIENT_ID", "")
-DROPBOX_CLIENT_SECRET = os.environ.get("DROPBOX_CLIENT_SECRET", "")
+_REFRESH_MARGIN_SECONDS = 60
 
 
 class DropboxService(ConnectorService):
@@ -32,16 +31,13 @@ class DropboxService(ConnectorService):
 
     def __init__(self, client, client_id: Optional[str] = None, client_secret: Optional[str] = None):
         super().__init__(client)
-        self.client_id = client_id or DROPBOX_CLIENT_ID
-        self.client_secret = client_secret or DROPBOX_CLIENT_SECRET
+        self.client_id = client_id or os.environ.get("DROPBOX_CLIENT_ID", "")
+        self.client_secret = client_secret or os.environ.get("DROPBOX_CLIENT_SECRET", "")
         if not self.client_id or not self.client_secret:
             logger.warning(
                 "DROPBOX_CLIENT_ID / DROPBOX_CLIENT_SECRET not set — OAuth will fail"
             )
 
-    # ------------------------------------------------------------------ #
-    # OAuth implementation                                                 #
-    # ------------------------------------------------------------------ #
 
     def get_auth_url(self, install_id: str, redirect_uri: str) -> str:
         """Build Dropbox OAuth URL with install_id as state."""
@@ -95,9 +91,6 @@ class DropboxService(ConnectorService):
         self.clear_tokens(install_id)
         return {"disconnected": True}
 
-    # ------------------------------------------------------------------ #
-    # Token management                                                     #
-    # ------------------------------------------------------------------ #
 
     def _get_valid_access_token(self, install_id: str) -> str:
         """Get a valid access token, refreshing if expired."""
@@ -105,8 +98,7 @@ class DropboxService(ConnectorService):
         if not tokens:
             raise ValueError("Not connected to Dropbox. Please authorize first.")
 
-        # Check if token is expired (with 60s buffer)
-        if tokens.get("expires_at", 0) < time.time() + 60:
+        if tokens.get("expires_at", 0) < time.time() + _REFRESH_MARGIN_SECONDS:
             refresh_token = tokens.get("refresh_token")
             if not refresh_token:
                 raise ValueError("Token expired and no refresh token available. Please re-authorize.")
@@ -124,9 +116,6 @@ class DropboxService(ConnectorService):
 
         return tokens["access_token"]
 
-    # ------------------------------------------------------------------ #
-    # File operations                                                      #
-    # ------------------------------------------------------------------ #
 
     def list_files(
         self,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-# --- Environment variable names --------------------------------------------
+# Environment variable names
 ENV_LLM_PROVIDER = "LLM_PROVIDER"
 ENV_LLM_URL = "LLM_URL"
 ENV_LLM_API_KEY = "LLM_API_KEY"
@@ -22,7 +22,7 @@ DEFAULT_DEMO_WHEN_DISCONNECTED = True
 DEFAULT_CACHE_TTL_SECONDS = 300
 DEFAULT_ALLOW_INSECURE_URLS = False
 
-# --- HTTP --------------------------------------------------------------------
+# HTTP
 HTTP_TIMEOUT_SECONDS = 15
 LLM_TIMEOUT_SECONDS = 60
 HTTP_UNAUTHORIZED = 401
@@ -38,7 +38,7 @@ SECURE_URL_SCHEMES = frozenset({"https"})
 DEV_URL_SCHEMES = frozenset({"http", "https"})
 DEFAULT_HTTPS_PORT = 443
 
-# --- LLM ---------------------------------------------------------------------
+# LLM
 PROVIDER_OPENAI = "openai"
 PROVIDER_ANTHROPIC = "anthropic"
 DEFAULT_LLM_PROVIDER = PROVIDER_OPENAI
@@ -46,7 +46,7 @@ ANTHROPIC_API_VERSION = "2023-06-01"
 LLM_MAX_TOKENS = 4096
 LLM_TEMPERATURE = 0.2
 
-# --- Login methods (pack `auth:` keys) ------------------------------------------
+# Login methods (pack `auth:` keys)
 AUTH_OAUTH2, AUTH_TOKEN, AUTH_BASIC, AUTH_SESSION = "oauth2", "token", "basic", "session"
 AUTH_METHODS = (AUTH_OAUTH2, AUTH_TOKEN, AUTH_BASIC, AUTH_SESSION)
 CREDENTIAL_METHODS = frozenset({AUTH_TOKEN, AUTH_BASIC, AUTH_SESSION})
@@ -66,7 +66,7 @@ LOGIN_URL_SCHEMES = ("https://", "http://")
 SESSION_PLACEHOLDER = "session"
 DEFAULT_SESSION_TTL_SECONDS = 1200
 
-# --- OAuth -------------------------------------------------------------------
+# OAuth
 TOKEN_ACCESS = "access_token"
 TOKEN_REFRESH = "refresh_token"
 TOKEN_EXPIRES_IN = "expires_in"
@@ -81,7 +81,7 @@ TOKEN_REFRESH_LEEWAY_SECONDS = 60
 GRANT_AUTHORIZATION_CODE = "authorization_code"
 GRANT_REFRESH_TOKEN = "refresh_token"
 
-# --- Connect page (token / basic / session) -----------------------------------------
+# Connect page (token / basic / session)
 CONNECT_PAGE_PATH = "/connect"
 CONNECT_OAUTH_PATH = "/connect/oauth"     # nonce-checked redirect to the vendor's sign-in page
 CONNECT_API_PATH = "/api/connect"
@@ -92,12 +92,12 @@ CONNECT_NONCE_BYTES = 24
 CONNECT_NONCE_TTL_SECONDS = 600
 CONNECTED_CODE = "credentials-saved"
 
-# --- Install modes -------------------------------------------------------------
+# Install modes
 MODE_LIVE = "live"
 MODE_DEMO = "demo"
 MODE_DISCONNECTED = "disconnected"
 
-# --- Query engine -------------------------------------------------------------
+# Query engine
 OP_EQ, OP_NEQ = "eq", "neq"
 OP_GT, OP_GTE, OP_LT, OP_LTE = "gt", "gte", "lt", "lte"
 OP_CONTAINS, OP_IN, OP_NOT_IN = "contains", "in", "not_in"
@@ -138,7 +138,7 @@ PAGING_PLACEHOLDERS = frozenset({"page", "size", "offset", "position"})
 METHOD_GET, METHOD_POST = "GET", "POST"
 ENTITY_METHODS = (METHOD_GET, METHOD_POST)
 
-# --- Chat answers ---------------------------------------------------------------
+# Chat answers
 DEFAULT_TOP_N = 5
 MIN_CHAT_CHART_GROUPS = 2
 TABLE_DISPLAY_CAP = 100

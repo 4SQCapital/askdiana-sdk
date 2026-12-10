@@ -5,9 +5,10 @@ Provides functions for OAuth flow, file listing, and file downloading
 from OneDrive using Microsoft Graph API with user-authorized access tokens.
 """
 
-import requests
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
+
+import requests
 
 _API_TIMEOUT = 30        # metadata, OAuth, list operations
 _DOWNLOAD_TIMEOUT = 300  # content download — 5 min for large files
@@ -24,10 +25,6 @@ ONEDRIVE_SCOPES = [
 
 SUPPORTED_EXTENSIONS = [".pdf", ".md", ".markdown", ".jpg", ".jpeg", ".png", ".webp"]
 
-
-# ------------------------------------------------------------------ #
-# OAuth helpers                                                        #
-# ------------------------------------------------------------------ #
 
 def build_auth_url(client_id: str, redirect_uri: str, state: str = "") -> str:
     """Build the Microsoft OAuth2 authorization URL."""
@@ -93,10 +90,6 @@ def get_user_info(access_token: str) -> Dict[str, Any]:
     return data
 
 
-# ------------------------------------------------------------------ #
-# OneDrive file operations                                             #
-# ------------------------------------------------------------------ #
-
 def list_files(
     access_token: str,
     folder_id: Optional[str] = None,
@@ -125,7 +118,6 @@ def list_files(
         name = item.get("name", "")
         extension = name.lower().rsplit(".", 1)[-1] if "." in name else ""
 
-        # Filter by supported extensions (skip unsupported files, include folders)
         if not is_folder and f".{extension}" not in SUPPORTED_EXTENSIONS:
             continue
 
@@ -148,7 +140,6 @@ def download_file(access_token: str, file_id: str) -> Tuple[bytes, str, str]:
     """Download a file from OneDrive using an access token."""
     headers = {"Authorization": f"Bearer {access_token}"}
 
-    # Get file metadata (includes @microsoft.graph.downloadUrl)
     meta_resp = requests.get(
         f"{GRAPH_API_URL}/me/drive/items/{file_id}",
         headers=headers,
@@ -164,7 +155,6 @@ def download_file(access_token: str, file_id: str) -> Tuple[bytes, str, str]:
     if not download_url:
         raise ValueError("No download URL available for this file")
 
-    # Download file content
     content_resp = requests.get(download_url, timeout=_DOWNLOAD_TIMEOUT)
     content_resp.raise_for_status()
 

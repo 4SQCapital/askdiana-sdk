@@ -8,26 +8,31 @@ history, and returns the AI response text.
 
 Usage::
 
-    from askdiana import ChatService
+    import google.generativeai as genai
+
+    from askdiana import ChatService, ExtensionApp
 
     class GeminiChatService(ChatService):
         def respond(self, install_id, message, history=None, **kwargs):
-            import google.generativeai as genai
             genai.configure(api_key=self.get_api_key(install_id))
             model = genai.GenerativeModel("gemini-2.0-flash")
-            response = model.generate_content(message)
-            return response.text
+            return model.generate_content(message).text
 
     app = ExtensionApp(__name__, auto_discover=False)
-    svc = GeminiChatService(app.client)
-    svc.register_routes(app)
+    GeminiChatService(app.client).register_routes(app)
 """
 
 import logging
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+import uuid
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+import requests
+from flask import jsonify, request
+
+from .client import AskDianaClient
+from .routes import bind_request_client, signature_required
 
 if TYPE_CHECKING:
-    from .client import AskDianaClient
     from .app import ExtensionApp
 
 logger = logging.getLogger(__name__)
@@ -46,12 +51,8 @@ class ChatService:
     - :meth:`on_uninstall` — Called when the extension is uninstalled.
     """
 
-    def __init__(self, client: "AskDianaClient"):
+    def __init__(self, client: Optional[AskDianaClient]):
         self.client = client
-
-    # ------------------------------------------------------------------ #
-    # Abstract method — subclass MUST implement                           #
-    # ------------------------------------------------------------------ #
 
     def respond(
         self,
@@ -76,29 +77,19 @@ class ChatService:
         """
         raise NotImplementedError("Subclasses must implement respond()")
 
-    # ------------------------------------------------------------------ #
-    # Optional hooks                                                       #
-    # ------------------------------------------------------------------ #
-
     def on_install(self, install_id: str, data: Dict[str, Any]) -> None:
         """Called when a user installs the extension.  Override to perform setup."""
-        pass
 
     def on_uninstall(self, install_id: str, data: Dict[str, Any]) -> None:
         """Called when a user uninstalls the extension.  Override to clean up."""
-        pass
-
-    # ------------------------------------------------------------------ #
-    # Helpers                                                              #
-    # ------------------------------------------------------------------ #
 
     def get_config(self, install_id: str, key: str, default: Any = None) -> Any:
         """Read a config value from the extension data storage."""
         try:
             result = self.client.get_data(install_id, "config", key)
-            return result.get("data", {}).get("value", default)
-        except Exception:
+        except (requests.RequestException, RuntimeError):
             return default
+        return result.get("data", {}).get("value", default)
 
     def set_config(self, install_id: str, key: str, value: Any) -> None:
         """Write a config value to the extension data storage."""
@@ -108,85 +99,28 @@ class ChatService:
         """Convenience method to read the extension's stored API key."""
         return self.get_config(install_id, "api_key")
 
-    def store_conversation(
-        self,
-        install_id: str,
-        chat_id: str,
-        message: str,
-        response: str,
-    ) -> None:
+    def store_conversation(self, install_id: str, chat_id: str, message: str, response: str) -> None:
         """Optionally store conversation in extension's own data storage."""
-        import uuid
-        entry_id = str(uuid.uuid4())
-        self.client.set_data(install_id, "conversations", entry_id, {
-            "chat_id": chat_id,
-            "message": message,
-            "response": response,
-        })
+        self.client.set_data(
+            install_id,
+            "conversations",
+            str(uuid.uuid4()),
+            {"chat_id": chat_id, "message": message, "response": response},
+        )
 
-    # ------------------------------------------------------------------ #
-    # Route registration                                                   #
-    # ------------------------------------------------------------------ #
-
-    def register_routes(
-        self,
-        ext_app: "ExtensionApp",
-        verify_signature: bool = True,
-    ) -> None:
-        """Register the chat respond route on the ExtensionApp.
-
-        Wires up:
-        - ``POST /api/chat`` → :meth:`respond`
+    def register_routes(self, ext_app: "ExtensionApp", verify_signature: bool = True) -> None:
+        """Register ``POST /api/chat`` → :meth:`respond` on the ExtensionApp.
 
         Args:
             ext_app: The ExtensionApp instance.
             verify_signature: If True, verify ``Authorization: Bearer`` token.
         """
-        from flask import request as flask_request, jsonify as flask_jsonify
-        from functools import wraps
-
-        svc = self
-        _ext_app = ext_app
-
-        def _apply_base_url(data):
-            """If the Ask backend passed askdiana_base_url, update the client.
-
-            Also lazily creates the client if ASKDIANA_BASE_URL was not set at
-            startup — the backend sends it in every proxied request.
-            """
-            base_url = None
-            if isinstance(data, dict):
-                base_url = data.pop("askdiana_base_url", None)
-            if base_url:
-                if svc.client:
-                    svc.client.base_url = base_url.rstrip("/")
-                elif _ext_app and _ext_app._api_key:
-                    from .client import AskDianaClient
-                    svc.client = AskDianaClient(
-                        api_key=_ext_app._api_key,
-                        base_url=base_url.rstrip("/"),
-                        verify_ssl=_ext_app._verify_ssl,
-                    )
-                    _ext_app.client = svc.client
-
-        def _require_signature(f):
-            @wraps(f)
-            def wrapper(*args, **kwargs):
-                if not verify_signature:
-                    return f(*args, **kwargs)
-                try:
-                    _ext_app.verify_request()
-                except Exception as e:
-                    logger.warning("Bearer token verification failed: %s", e)
-                    return flask_jsonify({"error": "Unauthorized"}), 401
-                return f(*args, **kwargs)
-            return wrapper
 
         @ext_app.flask.route("/api/chat", methods=["POST"])
-        @_require_signature
+        @signature_required(ext_app, verify_signature)
         def _chat_respond():
-            data = flask_request.get_json() or {}
-            _apply_base_url(data)
+            data = request.get_json() or {}
+            bind_request_client(self, ext_app, data)
 
             install_id = data.get("install_id", "")
             message = data.get("message", "")
@@ -195,7 +129,7 @@ class ChatService:
 
             if not install_id or not message:
                 logger.warning("[CHAT] Missing install_id or message in request")
-                return flask_jsonify({"error": "install_id and message required"}), 400
+                return jsonify({"error": "install_id and message required"}), 400
 
             logger.debug(
                 "[CHAT] Incoming request: install_id=%s chat_id=%s message_len=%d history_len=%d",
@@ -203,21 +137,20 @@ class ChatService:
             )
 
             try:
-                response_text = svc.respond(
+                response_text = self.respond(
                     install_id=install_id,
                     message=message,
                     history=history,
                     chat_id=chat_id,
                 )
-                logger.debug(
-                    "[CHAT] Response generated: install_id=%s response_len=%d",
-                    install_id, len(response_text) if response_text else 0,
-                )
-                return flask_jsonify({"response": response_text}), 200
             except Exception as e:
-                logger.error("[CHAT] Respond error for install_id=%s: %s", install_id, e, exc_info=True)
-                return flask_jsonify({"error": str(e)}), 500
+                logger.exception("[CHAT] Respond error for install_id=%s", install_id)
+                return jsonify({"error": str(e)}), 500
 
-        logger.info(
-            "ChatService routes registered: POST /api/chat"
-        )
+            logger.debug(
+                "[CHAT] Response generated: install_id=%s response_len=%d",
+                install_id, len(response_text) if response_text else 0,
+            )
+            return jsonify({"response": response_text}), 200
+
+        logger.info("ChatService routes registered: POST /api/chat")

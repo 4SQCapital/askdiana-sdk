@@ -171,7 +171,8 @@ def _method(pack: Pack, option: dict, install_id: str, nonce: str, oauth_url: st
         if not oauth_url:
             return ""
         label = escape(option["label"])
-        return f'<div class="method"><h2>{label}</h2>{desc}<a class="button" href="{escape(oauth_url)}">{label}</a></div>'
+        button = f'<a class="button" href="{escape(oauth_url)}">{label}</a>'
+        return f'<div class="method"><h2>{label}</h2>{desc}{button}</div>'
     return f'<div class="method">{_form(pack.auth.credentials[method], install_id, nonce, previous, desc)}</div>'
 
 

@@ -26,21 +26,27 @@ import copy
 import os
 import threading
 import time
+from typing import Any, Dict, List, Optional, Tuple
+
 import requests
-from typing import Optional, Dict, Any, List
 
 
-# How long to cache install metadata (config, scopes) before re-fetching.
-# Tunable via env so deployments with rapid config churn can shorten it.
-# Cache is invalidated immediately on any 4xx response so a revoke or
-# reinstall isn't stuck on stale data for the full TTL.
-_INSTALL_INFO_TTL = int(os.environ.get("ASKDIANA_SDK_CACHE_TTL", "30"))
+def _install_info_ttl() -> int:
+    """Seconds to cache install metadata; ASKDIANA_SDK_CACHE_TTL, default 30."""
+    return int(os.environ.get("ASKDIANA_SDK_CACHE_TTL", "30"))
 
 
 def _scope(scope: str) -> Optional[Dict[str, str]]:
     if scope not in ("install", "tenant"):
         raise ValueError("scope must be 'install' or 'tenant'")
     return {"scope": scope} if scope == "tenant" else None
+
+
+def _json(response: requests.Response) -> Dict[str, Any]:
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise RuntimeError(f"Non-JSON response from API ({response.status_code}): {response.text[:200]}") from exc
 
 
 class AskDianaClient:
@@ -67,11 +73,8 @@ class AskDianaClient:
         self.timeout = timeout
         self._session = requests.Session()
         self._session.verify = verify_ssl
-        self._session.headers.update({
-            "X-API-Key": self.api_key,
-        })
-        # TTL cache: install_id -> (expires_at, install_info_dict)
-        self._install_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._session.headers["X-API-Key"] = self.api_key
+        self._install_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._install_cache_lock = threading.Lock()
         self._context: Optional[str] = None
 
@@ -108,42 +111,31 @@ class AskDianaClient:
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Make an authenticated request to the Extension API."""
-        url = f"{self.base_url}/api/ext{path}"
-        headers = self._headers(install_id)
         response = self._session.request(
             method,
-            url,
-            headers=headers,
+            f"{self.base_url}/api/ext{path}",
+            headers=self._headers(install_id),
             params=params,
             json=json_body,
             timeout=self.timeout,
         )
-        # On any 4xx (revoked key, scope change, install disabled) drop the
-        # cached install snapshot so the next call hits the backend fresh
-        # instead of looping on stale state.
+        # A 4xx means a revoke, scope change or disabled install: don't serve the cached snapshot again.
         if 400 <= response.status_code < 500:
             self._invalidate_install_cache(install_id)
         response.raise_for_status()
-        try:
-            return response.json()
-        except ValueError:
-            raise RuntimeError(
-                f"Non-JSON response from API ({response.status_code}): "
-                f"{response.text[:200]}"
-            )
-
-    # ------------------------------------------------------------------ #
-    # Endpoints                                                            #
-    # ------------------------------------------------------------------ #
+        return _json(response)
 
     def list_documents(
         self,
         install_id: str,
         limit: int = 50,
         offset: int = 0,
+        mine: bool = False,
     ) -> Dict[str, Any]:
-        """List documents for the installing user.
+        """List documents the installing user can read: their own, ones shared
+        with Everyone, and ones shared with their teams and projects (only the
+        persona's documents while they work in a persona). ``mine=True`` lists
+        only their own uploads.
 
         Requires scope: ``documents:read``
 
@@ -153,14 +145,15 @@ class AskDianaClient:
                 "success": true,
                 "documents": [
                     {"id": "...", "file_name": "...", "file_type": "...",
-                     "file_size": 12345, "created_at": "..."}
+                     "file_size": 12345, "created_at": "...",
+                     "mine": true, "shared_with_everyone": false}
                 ]
             }
         """
-        return self._request(
-            "GET", "/documents", install_id,
-            params={"limit": limit, "offset": offset},
-        )
+        params: Dict[str, Any] = {"limit": limit, "offset": offset}
+        if mine:
+            params["mine"] = 1
+        return self._request("GET", "/documents", install_id, params=params)
 
     def list_chats(
         self,
@@ -294,6 +287,103 @@ class AskDianaClient:
             params={"limit": limit, "offset": offset},
         )
 
+    def list_team_members(self, install_id: str, team_id: str) -> Dict[str, Any]:
+        """People in a team the installing user belongs to.
+
+        Requires scopes: ``teams:read`` and ``members:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "team": {"id": "...", "name": "..."},
+                "members": [{"id": "...", "name": "...", "email": "...", "role": "member"}]
+            }
+        """
+        return self._request("GET", f"/teams/{team_id}/members", install_id)
+
+    def list_project_members(self, install_id: str, project_id: str) -> Dict[str, Any]:
+        """People in a project the installing user belongs to.
+
+        Requires scopes: ``projects:read`` and ``members:read``
+
+        Returns the same shape as :meth:`list_team_members`, with ``project``.
+        """
+        return self._request("GET", f"/projects/{project_id}/members", install_id)
+
+    def list_personas(self, install_id: str) -> Dict[str, Any]:
+        """The personas the installing user belongs to, and which one they
+        work in now. Pass an id to :meth:`list_persona_members` to see who is
+        in it.
+
+        Requires scope: ``personas:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "current": "...",        # the active persona's id, or null
+                "personas": [
+                    {"id": "...", "name": "...", "kind": "admin_managed",
+                     "is_default": false, "current": true}
+                ]
+            }
+        """
+        return self._request("GET", "/personas", install_id)
+
+    def list_persona_members(self, install_id: str, persona_id: str = "current") -> Dict[str, Any]:
+        """People in a persona. ``"current"`` is the persona the user works in
+        now; another persona must be one the user belongs to.
+
+        Requires scope: ``members:read``
+
+        Returns::
+
+            {
+                "success": true,
+                "persona": {"id": "...", "name": "..."},
+                "members": [{"id": "...", "name": "...", "email": "...", "role": null}]
+            }
+        """
+        return self._request("GET", f"/personas/{persona_id}/members", install_id)
+
+    def notify(
+        self,
+        install_id: str,
+        title: str,
+        user_ids: Optional[List[str]] = None,
+        emails: Optional[List[str]] = None,
+        message: Optional[str] = None,
+        link_params: Optional[Dict[str, Any]] = None,
+        email: bool = False,
+    ) -> Dict[str, Any]:
+        """Put a notification in the bell of people in the user's organization,
+        and with ``email=True`` email them too.
+
+        Clicking it opens your extension in Ask DIANA; ``link_params`` (e.g.
+        ``{"post": "123"}``) are added to your UI page's URL so you can show
+        the right item. The title is shown as "<Extension name>: <title>".
+        Limits: 50 recipients per call, 300 an hour per install, title 120
+        characters, message 1000. Recipients outside the organization are
+        returned in ``unknown`` and not notified.
+
+        Requires scope: ``notifications:send``
+
+        Returns::
+
+            {"success": true, "notified": 1, "emailed": 1, "unknown": []}
+        """
+        body: Dict[str, Any] = {"title": title, "email": email}
+        if user_ids:
+            body["user_ids"] = user_ids
+        if emails:
+            body["emails"] = emails
+        if message:
+            body["message"] = message
+        if link_params:
+            body["link_params"] = link_params
+        return self._request("POST", "/notifications", install_id, json_body=body)
+
     def get_install_info(self, install_id: str) -> Dict[str, Any]:
         """Get install metadata (scopes, config, status).
 
@@ -309,7 +399,7 @@ class AskDianaClient:
                 return entry[1]
         info = self._request("GET", "/install", install_id)
         with self._install_cache_lock:
-            self._install_cache[install_id] = (time.time() + _INSTALL_INFO_TTL, info)
+            self._install_cache[install_id] = (time.time() + _install_info_ttl(), info)
         return info
 
     def upload_document(
@@ -339,31 +429,19 @@ class AskDianaClient:
                 "message": "Document accepted for processing"
             }
         """
-        url = f"{self.base_url}/api/ext/documents/upload"
-        headers = self._headers(install_id)
-        files = {"file": (file_name, file_content)}
         data: Dict[str, str] = {"source_type": source_type}
         if source_reference:
             data["source_reference"] = source_reference
 
-        # Use a longer timeout for file uploads — the backend needs time
-        # to receive, store, and begin processing the document.
-        upload_timeout = max(self.timeout, 300)
         response = self._session.post(
-            url,
-            headers=headers,
-            files=files,
+            f"{self.base_url}/api/ext/documents/upload",
+            headers=self._headers(install_id),
+            files={"file": (file_name, file_content)},
             data=data,
-            timeout=upload_timeout,
+            timeout=max(self.timeout, 300),
         )
         response.raise_for_status()
-        try:
-            return response.json()
-        except ValueError:
-            raise RuntimeError(
-                f"Non-JSON response from upload API ({response.status_code}): "
-                f"{response.text[:200]}"
-            )
+        return _json(response)
 
     def get_document(
         self,
@@ -487,9 +565,6 @@ class AskDianaClient:
         """
         return self._request("DELETE", f"/documents/{document_id}", install_id)
 
-    # ------------------------------------------------------------------ #
-    # Chats (extended)                                                      #
-    # ------------------------------------------------------------------ #
 
     def create_chat(
         self,
@@ -579,9 +654,6 @@ class AskDianaClient:
             json_body={"message": message},
         )
 
-    # ------------------------------------------------------------------ #
-    # Install & Config helpers                                              #
-    # ------------------------------------------------------------------ #
 
     def get_config(
         self,
@@ -617,9 +689,6 @@ class AskDianaClient:
         info = self.get_install_info(install_id)
         return info.get("install", {}).get("scopes_granted", [])
 
-    # ------------------------------------------------------------------ #
-    # Extension Data Storage                                               #
-    # ------------------------------------------------------------------ #
 
     def get_data(
         self,
@@ -721,9 +790,6 @@ class AskDianaClient:
         """
         return self._request("GET", f"/data/{namespace}", install_id, params=_scope(scope))
 
-    # ------------------------------------------------------------------ #
-    # Extension Schema Management                                          #
-    # ------------------------------------------------------------------ #
 
     def register_schema(
         self,

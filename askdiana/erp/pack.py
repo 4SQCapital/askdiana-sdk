@@ -12,7 +12,6 @@ from . import constants as C
 from .errors import ErpError
 from .mapping import placeholders
 
-# ---------------------------------------------------------------------------- specs
 
 @dataclass(frozen=True)
 class FieldSpec:
@@ -310,7 +309,6 @@ class Pack:
         raise ErpError(ErpError.NOT_FOUND, f"Unknown dashboard tab '{tab_id}'")
 
 
-# ---------------------------------------------------------------------------- loading
 
 @lru_cache(maxsize=16)
 def load_pack(path: str | Path) -> Pack:
@@ -469,8 +467,11 @@ def _parse_tab(raw: Mapping[str, Any], metrics_raw: Mapping[str, Any]) -> TabSpe
         ))
     bars = tuple(
         BarSpec(title=bar["title"], segments=tuple(
-            SegmentSpec(metric=s["metric"], label=s.get("label", (metrics_raw.get(s["metric"]) or {}).get("label", s["metric"])),
-                        color=s.get("color"))
+            SegmentSpec(
+                metric=s["metric"],
+                label=s.get("label", (metrics_raw.get(s["metric"]) or {}).get("label", s["metric"])),
+                color=s.get("color"),
+            )
             for s in bar.get("segments") or ()
         ))
         for bar in raw.get("bars") or ()
@@ -486,7 +487,6 @@ def _parse_assistant(raw: Mapping[str, Any]) -> AssistantSpec:
     return AssistantSpec(**values)
 
 
-# ---------------------------------------------------------------------------- validation
 
 def _strings(value: Any) -> list[str]:
     """Every string inside a nested body (dicts and lists)."""
@@ -524,7 +524,10 @@ def _validate(pack: Pack) -> list[str]:
         problems.extend(_credential_problems(spec))
     tenant = pack.auth.oauth2.tenant if pack.auth.oauth2 else None
     if tenant:
-        need(bool(tenant.header) != bool(tenant.path_suffix), "auth.oauth2.tenant: set exactly one of header / path_suffix")
+        need(
+            bool(tenant.header) != bool(tenant.path_suffix),
+            "auth.oauth2.tenant: set exactly one of header / path_suffix",
+        )
 
     for entity in pack.entities.values():
         for spec in entity.fields.values():
@@ -561,7 +564,10 @@ def _validate(pack: Pack) -> list[str]:
         need(chart.type in C.CHART_TYPES, f"{ctx}: unknown type '{chart.type}'")
         need(chart.value_format in C.FORMATS, f"{ctx}: unknown value_format '{chart.value_format}'")
         if chart.metrics:
-            need(not (chart.entity or chart.group_by or chart.rank_by), f"{ctx}: a metrics chart has no entity / group_by / rank_by")
+            need(
+                not (chart.entity or chart.group_by or chart.rank_by),
+                f"{ctx}: a metrics chart has no entity / group_by / rank_by",
+            )
             for ref in chart.metrics:
                 need(ref in pack.metrics, f"{ctx}: unknown metric '{ref}'")
             continue
@@ -585,7 +591,10 @@ def _validate(pack: Pack) -> list[str]:
         for bar in tab.bars:
             need(bool(bar.segments), f"tab {tab.id}: bar '{bar.title}' needs segments")
             for segment in bar.segments:
-                need(segment.metric in pack.metrics, f"tab {tab.id}: bar '{bar.title}' uses unknown metric '{segment.metric}'")
+                need(
+                    segment.metric in pack.metrics,
+                    f"tab {tab.id}: bar '{bar.title}' uses unknown metric '{segment.metric}'",
+                )
 
     a = pack.assistant
     for name in a.fallback_endpoints:

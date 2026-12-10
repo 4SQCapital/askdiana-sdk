@@ -5,7 +5,6 @@ from unittest import mock
 from askdiana.erp.pack import _validate
 from askdiana.erp.session import Session
 from askdiana.erp.source import fetch_raw
-
 from tests.erp.test_query_paging_and_derive import pack_with
 
 INVOICES = {

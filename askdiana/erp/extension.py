@@ -38,7 +38,7 @@ class ErpExtension:
         self.source: DataSource | None = None
         self.pipeline: AnswerPipeline | None = None
 
-    def mount(self, app) -> "ErpExtension":
+    def mount(self, app) -> ErpExtension:
         self.connector = ErpConnector(app.client, self.pack)
         self.source = DataSource(self.pack, self.connector, DirectTransport(self.connector, self.pack),
                                 demo_provider=self._demo_provider)

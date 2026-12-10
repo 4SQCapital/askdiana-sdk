@@ -5,19 +5,18 @@ Extends ``ConnectorService`` to provide Google Drive file listing
 and syncing via OAuth2 (user authorizes their Google account).
 """
 
-import os
 import logging
+import os
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from askdiana import ConnectorService
-
 import google_drive
+
+from askdiana import ConnectorService
 
 logger = logging.getLogger(__name__)
 
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+_REFRESH_MARGIN_SECONDS = 60
 
 
 class GoogleDriveService(ConnectorService):
@@ -32,16 +31,13 @@ class GoogleDriveService(ConnectorService):
 
     def __init__(self, client, client_id: Optional[str] = None, client_secret: Optional[str] = None):
         super().__init__(client)
-        self.client_id = client_id or GOOGLE_CLIENT_ID
-        self.client_secret = client_secret or GOOGLE_CLIENT_SECRET
+        self.client_id = client_id or os.environ.get("GOOGLE_CLIENT_ID", "")
+        self.client_secret = client_secret or os.environ.get("GOOGLE_CLIENT_SECRET", "")
         if not self.client_id or not self.client_secret:
             logger.warning(
                 "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set — OAuth will fail"
             )
 
-    # ------------------------------------------------------------------ #
-    # OAuth implementation                                                 #
-    # ------------------------------------------------------------------ #
 
     def get_auth_url(self, install_id: str, redirect_uri: str) -> str:
         """Build Google OAuth URL with install_id as state."""
@@ -65,7 +61,6 @@ class GoogleDriveService(ConnectorService):
         access_token = token_data["access_token"]
         user_info = google_drive.get_user_info(access_token)
 
-        # Store tokens in extension data store
         self.store_tokens(install_id, {
             "access_token": access_token,
             "refresh_token": token_data.get("refresh_token"),
@@ -92,16 +87,12 @@ class GoogleDriveService(ConnectorService):
         """Revoke Google tokens and clear stored credentials."""
         tokens = self.get_tokens(install_id)
         if tokens:
-            # Try revoking with Google
             token = tokens.get("refresh_token") or tokens.get("access_token")
             if token:
                 google_drive.revoke_token(token)
         self.clear_tokens(install_id)
         return {"disconnected": True}
 
-    # ------------------------------------------------------------------ #
-    # Token management                                                     #
-    # ------------------------------------------------------------------ #
 
     def _get_valid_access_token(self, install_id: str) -> str:
         """Get a valid access token, refreshing if expired."""
@@ -109,8 +100,7 @@ class GoogleDriveService(ConnectorService):
         if not tokens:
             raise ValueError("Not connected to Google Drive. Please authorize first.")
 
-        # Check if token is expired (with 60s buffer)
-        if tokens.get("expires_at", 0) < time.time() + 60:
+        if tokens.get("expires_at", 0) < time.time() + _REFRESH_MARGIN_SECONDS:
             refresh_token = tokens.get("refresh_token")
             if not refresh_token:
                 raise ValueError("Token expired and no refresh token available. Please re-authorize.")
@@ -128,9 +118,6 @@ class GoogleDriveService(ConnectorService):
 
         return tokens["access_token"]
 
-    # ------------------------------------------------------------------ #
-    # File operations                                                      #
-    # ------------------------------------------------------------------ #
 
     def list_files(
         self,
@@ -180,5 +167,4 @@ class GoogleDriveService(ConnectorService):
         access_token = self._get_valid_access_token(install_id)
         return google_drive.download_file(access_token, file_id)
 
-    # sync_file is inherited from ConnectorService — it automatically
-    # passes install_id to download_file via **download_kwargs.
+    # sync_file comes from ConnectorService and passes install_id through to download_file.

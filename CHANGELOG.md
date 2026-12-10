@@ -11,6 +11,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **`client.list_personas(install_id)`** — the personas the installing user belongs to (`id`, `name`, `kind`, `is_default`) and which one they work in now (`current`). Pass an id to `list_persona_members`. Needs the new `personas:read` permission in `manifest.json` and a platform with `GET /api/ext/personas`.
+
 - **User and persona context** — Ask DIANA now tells an extension who is using it and in which persona, signed with the extension's API key. Python: `verify_context()`, `request_context()` / `ExtensionApp.request_context()` (reads `X-AskDiana-Context` or the chat body's `context`; a forged one becomes a 401), and `AskDianaClient.with_context(ctx)` so document reads and search run under that user's persona. askdiana-ui: `bridge.fetch` (sends the header), `bridge.user()`, `bridge.onContext()`, and `InitData.context`. Needs a platform with `/api/extensions/<install_id>/context`; on older platforms there is no context and everything works as before.
 
 - **`bridge.sendToChat(text)`** (askdiana-ui) — from the side panel, sends a prompt into the user's AskDiana chat in the extension's chat mode, as if they typed it (for example "Provide full details and analysis of case A-1057" when a row is opened). Resolves `"sent"`, `"busy"`, `"other_chat"` (a conversation in another mode is open), `"unavailable"`, `"no_chat"`, `"empty"`, or `"unsupported"` on a platform without the matching change.

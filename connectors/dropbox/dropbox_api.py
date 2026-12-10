@@ -6,9 +6,10 @@ from Dropbox using user-authorized access tokens.
 """
 
 import json
-import requests
-from typing import Optional, Tuple, Dict, Any
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
+
+import requests
 
 _API_TIMEOUT = 30        # metadata, OAuth, list operations
 _DOWNLOAD_TIMEOUT = 300  # content download — 5 min for large files
@@ -36,10 +37,6 @@ MIME_MAP = {
     "webp": "image/webp",
 }
 
-
-# ------------------------------------------------------------------ #
-# OAuth helpers                                                        #
-# ------------------------------------------------------------------ #
 
 def build_auth_url(client_id: str, redirect_uri: str, state: str = "") -> str:
     """Build the Dropbox OAuth2 authorization URL."""
@@ -116,13 +113,9 @@ def revoke_token(access_token: str) -> bool:
             timeout=_API_TIMEOUT,
         )
         return resp.status_code == 200
-    except Exception:
+    except requests.RequestException:
         return False
 
-
-# ------------------------------------------------------------------ #
-# Dropbox file operations                                              #
-# ------------------------------------------------------------------ #
 
 def list_files(
     access_token: str,
@@ -161,7 +154,6 @@ def list_files(
         name = entry.get("name", "")
         extension = name.lower().rsplit(".", 1)[-1] if "." in name else ""
 
-        # Filter by supported extensions (skip unsupported files, include folders)
         if not is_folder and f".{extension}" not in SUPPORTED_EXTENSIONS:
             continue
 
@@ -194,11 +186,9 @@ def download_file(access_token: str, file_path: str) -> Tuple[bytes, str, str]:
     )
     response.raise_for_status()
 
-    # Get metadata from response header
     api_result = json.loads(response.headers.get("Dropbox-API-Result", "{}"))
     file_name = api_result.get("name", file_path.split("/")[-1])
 
-    # Determine mime type from extension
     extension = file_name.lower().rsplit(".", 1)[-1] if "." in file_name else ""
     mime_type = MIME_MAP.get(extension, "application/octet-stream")
 

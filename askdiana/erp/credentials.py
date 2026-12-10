@@ -65,7 +65,6 @@ class CredentialFlow:
         self._label = label
         self._sessions = TTLCache(spec.login.ttl_seconds) if spec.login else None
 
-    # ------------------------------------------------------------ connect
 
     def clean(self, form: Mapping[str, Any]) -> dict[str, str]:
         values: dict[str, str] = {}
@@ -96,7 +95,6 @@ class CredentialFlow:
     def account_label(self, values: Mapping[str, str]) -> str | None:
         return render(self.spec.account_label, values) if self.spec.account_label else None
 
-    # ------------------------------------------------------------ every request
 
     def session(self, install_id: str, values: Mapping[str, str], *, force_refresh: bool = False) -> Session:
         context: dict[str, Any] = dict(values)
@@ -134,8 +132,11 @@ class CredentialFlow:
         except requests.RequestException as exc:
             raise ErpError(ErpError.VENDOR, f"{self._label} could not be reached: {exc}") from exc
         if not response.ok:
-            raise ErpError(ErpError.UNAUTHORIZED, f"{self._label} rejected the login. Reconnect with the correct details.",
-                        vendor_status=response.status_code)
+            raise ErpError(
+                ErpError.UNAUTHORIZED,
+                f"{self._label} rejected the login. Reconnect with the correct details.",
+                vendor_status=response.status_code,
+            )
         if login.session_from == C.SESSION_FROM_COOKIE:
             session = response.cookies.get(login.session_key)
         else:

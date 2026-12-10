@@ -34,6 +34,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+try:
+    from flask import g, request
+except ImportError:  # Flask is optional (askdiana[app]); only request_context() needs it.
+    g = request = None
+
 HEADER = "X-AskDiana-Context"
 ISSUER = "askdiana"
 LEEWAY_SECONDS = 30
@@ -122,7 +127,12 @@ def verify_context(
     if not isinstance(expires_at, (int, float)) or expires_at + LEEWAY_SECONDS < current:
         raise ContextError("Context has expired")
 
-    persona = claims.get("persona")
+    persona_claim = claims.get("persona")
+    persona = (
+        Persona(id=str(persona_claim["id"]), name=str(persona_claim.get("name") or ""), kind=persona_claim.get("kind"))
+        if persona_claim
+        else None
+    )
     return RequestContext(
         token=str(token),
         user_id=str(claims.get("sub")),
@@ -131,9 +141,7 @@ def verify_context(
         extension_id=str(claims.get("ext")),
         name=claims.get("name"),
         email=claims.get("email"),
-        persona=Persona(id=str(persona["id"]), name=str(persona.get("name") or ""), kind=persona.get("kind"))
-        if persona
-        else None,
+        persona=persona,
         expires_at=int(expires_at),
         role=claims.get("role"),
     )
@@ -154,8 +162,8 @@ def request_context(
         ContextError: If a context was sent but can't be trusted, or if
             ``required`` and none was sent.
     """
-    from flask import g, request
-
+    if request is None:
+        raise RuntimeError("request_context() needs Flask: pip install askdiana[app]")
     if _G_KEY in g:
         cached = g.get(_G_KEY)
         if cached is None and required:

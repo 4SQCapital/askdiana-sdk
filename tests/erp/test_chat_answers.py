@@ -4,7 +4,6 @@ from datetime import date, timedelta
 from askdiana.erp.blocks import build_blocks
 from askdiana.erp.pipeline import Answer
 from askdiana.erp.query import apply_filters
-
 from tests.erp.test_months_and_label_sort import pack_with
 
 TODAY = date.today()

@@ -1,10 +1,10 @@
 import unittest
 
+from flask import Flask, jsonify, request
+
 from askdiana.erp import constants as C
 from askdiana.erp.errors import ErpError
 from askdiana.erp.llm import AnthropicClient, OpenAICompatibleClient, llm_from_env
-from flask import Flask, jsonify, request
-
 from tests.erp.fakes import Served, env
 
 ALL_LLM_ENV = (C.ENV_LLM_PROVIDER, C.ENV_LLM_URL, C.ENV_LLM_API_KEY, C.ENV_LLM_MODEL, *C.LEGACY_LLM_ENV.values())

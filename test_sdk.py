@@ -3,8 +3,9 @@ Quick test script for askdiana SDK features.
 Run from the SDK root: python test_sdk.py
 """
 
-import sys
 import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 print("=" * 60)
@@ -12,10 +13,15 @@ print("1. MODELS & FIELDS")
 print("=" * 60)
 
 from askdiana import (
-    ExtModel, StringField, TextField, IntegerField,
-    FloatField, BooleanField, DateTimeField, JsonField,
-    register_all_models,
+    BooleanField,
+    DateTimeField,
+    ExtModel,
+    IntegerField,
+    JsonField,
+    StringField,
+    TextField,
 )
+
 
 class TaskTracker(ExtModel):
     __tablename__ = "ext_myapp_tasks"
@@ -26,8 +32,9 @@ class TaskTracker(ExtModel):
     created_at = DateTimeField(nullable=True)
 
 print(f"TaskTracker fields: {[f.name for f in TaskTracker._fields]}")
-print(f"TaskTracker schema:")
+print("TaskTracker schema:")
 import json
+
 print(json.dumps(TaskTracker.to_schema(), indent=2))
 
 print()
@@ -46,7 +53,7 @@ class CompletableTask(TaskTracker):
 
 print(f"CompletableTask fields: {[f.name for f in CompletableTask._fields]}")
 print(f"Inherited from TaskTracker: {[f.name for f in TaskTracker._fields]}")
-print(f"CompletableTask schema:")
+print("CompletableTask schema:")
 print(json.dumps(CompletableTask.to_schema(), indent=2))
 
 # Verify inheritance works correctly
@@ -110,6 +117,7 @@ print("5. EXTENSION SERVICE")
 print("=" * 60)
 
 from askdiana import ExtensionService
+
 
 class TaskService(ExtensionService):
     def create_task(self, install_id, title, priority=3):
@@ -175,8 +183,9 @@ print("8. CONTROLLER DECORATORS (requires Flask)")
 print("=" * 60)
 
 try:
-    from flask import Flask, Blueprint
-    from askdiana.controller import webhook_required, install_id_required
+    from flask import Blueprint, Flask
+
+    from askdiana.controller import install_id_required, webhook_required
 
     test_app = Flask(__name__)
     test_bp = Blueprint("test", __name__)
