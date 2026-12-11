@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite build --watch",
+    "dev": "node dev.mjs",
     "build": "vite build"
   },
   "dependencies": {
