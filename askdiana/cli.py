@@ -13,10 +13,13 @@ Usage::
     askdiana db push --install-id <id> --version 1.0.0
     askdiana package
     askdiana deploy
+    askdiana figma login
+    askdiana figma import <figma link>
 """
 
 import argparse
 import contextlib
+import getpass
 import glob
 import json
 import os
@@ -36,6 +39,7 @@ import urllib3
 import websocket
 from dotenv import load_dotenv
 
+from . import figma
 from .client import AskDianaClient
 from .discovery import discover_models
 
@@ -194,7 +198,7 @@ VIEWS_PACKAGE_JSON = """{
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite build --watch",
+    "dev": "node dev.mjs",
     "build": "vite build"
   },
   "dependencies": {
@@ -970,6 +974,7 @@ def _scaffold_react_views(base: str, name: str, slug: str) -> None:
 
     _write(os.path.join(base, "package.json"), VIEWS_PACKAGE_JSON % {"slug": slug, "tgz": tgz_name})
     _write(os.path.join(base, "vite.config.ts"), VIEWS_VITE_CONFIG)
+    shutil.copy2(os.path.join(ERP_TEMPLATE_DIR, "dev.mjs"), base)
     _write(os.path.join(base, "index.html"), VIEWS_INDEX_HTML)
     _write(os.path.join(base, "postcss.config.js"), VIEWS_POSTCSS_CONFIG)
     _write(os.path.join(base, "tailwind.config.ts"), VIEWS_TAILWIND_CONFIG)
@@ -1376,6 +1381,111 @@ def cmd_instance(args):
         return
 
 
+def _figma_client(refresh: bool = False) -> "figma.FigmaClient":
+    token = figma.load_token()
+    if not token:
+        _fail("no Figma token. Run: askdiana figma login (or set FIGMA_TOKEN)")
+    return figma.FigmaClient(token, cache_dir=os.path.join(_GLOBAL_DIR, "figma-cache"), refresh=refresh)
+
+
+def _ask_figma_screens(rows: List[Tuple[str, str, str]]) -> List[str]:
+    if not sys.stdin.isatty():
+        return []
+    print("Screens in this file:")
+    for i, (page, fid, name) in enumerate(rows, 1):
+        print(f"  {i:>3}. {name}  ({page}, {fid})")
+    answer = input("Which ones? Numbers separated by commas, or 'all': ").strip().lower()
+    if answer == "all":
+        return [fid for _page, fid, _name in rows]
+    picked = []
+    for part in answer.split(","):
+        part = part.strip()
+        if part.isdigit() and 1 <= int(part) <= len(rows):
+            picked.append(rows[int(part) - 1][1])
+    return picked
+
+
+def _print_figma_report(report, link: str) -> None:
+    print()
+    for s in report.screens:
+        if s.written:
+            with open(os.path.join(os.getcwd(), *s.written.split("/")), encoding="utf-8") as f:
+                todos = f.read().count("TODO")
+            print(f"  ok      {s.name} -> {s.written} ({todos} TODO{'s' if todos != 1 else ''})")
+        else:
+            print(f"  failed  {s.name}: {s.error}")
+        for w in s.warnings:
+            print(f"          note: {w}")
+    for edited, side in report.kept:
+        print(f"  kept    {edited}: you changed it, so the new version is in {side}")
+    for path, errors in report.type_errors.items():
+        print(f"  check   {path} still has {len(errors)} TypeScript error(s), e.g. {errors[0]}")
+    if report.unchecked:
+        print("  check   skipped: TypeScript isn't installed here. Run npm install, then npm run build.")
+    if report.stopped:
+        print(f"\nStopped early: {report.stopped}")
+    failed = [s for s in report.screens if not s.written]
+    if failed:
+        # Names are easier to read; ids when a name would break the comma list or the quotes.
+        wanted = [s.node_id if any(c in s.name for c in ',"') else s.name for s in failed]
+        print("\nTo try only the failed screens again:")
+        print(f'  askdiana figma import "{link}" --screens "{",".join(wanted)}"')
+    if report.app_hint:
+        print(f"\nviews/app.tsx was already changed, so add the screens yourself:\n  {report.app_hint}")
+    if any(s.written for s in report.screens):
+        print("\nNext: npm run build, then askdiana dev. Connect the real data where the code says TODO.")
+
+
+def cmd_figma(args):
+    action = args.figma_command
+    try:
+        if action == "login":
+            token = (args.token or getpass.getpass("Figma personal access token (Figma > Settings > Security): ")).strip()
+            if not token:
+                _fail("no token given.")
+            me = figma.FigmaClient(token).me()
+            figma.save_token(token)
+            print(f"Signed in to Figma as {me.get('handle', 'you')}. The token is saved on this computer only.")
+            return
+        if action == "logout":
+            figma.save_token(None)
+            print("Figma token removed from this computer.")
+            return
+        if action == "list":
+            name, rows = figma.list_frames(_figma_client(args.refresh), args.link)
+            print(f"{name}:")
+            page = None
+            for p, fid, frame in rows:
+                if p != page:
+                    print(f"  {p}")
+                    page = p
+                print(f"    {fid:<12} {frame}")
+            return
+        cmd_figma_import(args)
+    except (figma.FigmaError, figma.AIError) as e:
+        _fail(str(e))
+
+
+def cmd_figma_import(args):
+    _load_env()
+    root = os.getcwd()
+    if not os.path.exists(os.path.join(root, "manifest.json")):
+        _fail("run this in an extension folder (no manifest.json here).")
+    if not (os.path.isdir(os.path.join(root, "views")) and os.path.exists(os.path.join(root, "package.json"))):
+        _fail("this extension has no React views. Create one with: askdiana init <name> --ui react")
+
+    ai = figma.own_ai(args.ai_key, args.ai_provider, args.ai_model,
+                      os.environ.get("ANTHROPIC_API_KEY"), os.environ.get("OPENAI_API_KEY"), args.ai_url)
+
+    wanted = [s for s in (args.screens or "").split(",") if s.strip()] or None
+    report = figma.run_import(root, _figma_client(args.refresh), ai, args.link, wanted=wanted,
+                              choose=_ask_figma_screens, force=args.force, redo=args.redo,
+                              check=not args.no_check, status=figma.Status)
+    _print_figma_report(report, args.link)
+    if not any(s.written for s in report.screens):
+        sys.exit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="askdiana", description="Ask DIANA Extension SDK CLI")
     sub = parser.add_subparsers(dest="command")
@@ -1439,6 +1549,27 @@ def main():
     chk_p = inst_sub.add_parser("check", help="Show which instance, extension and workspace this folder uses")
     chk_p.add_argument("name", nargs="?", default=None)
 
+    fig_p = sub.add_parser("figma", help="Import screens from a Figma design into the extension's React views")
+    fig_sub = fig_p.add_subparsers(dest="figma_command")
+    fig_sub.required = True
+    login_p = fig_sub.add_parser("login", help="Save your Figma personal access token on this computer")
+    login_p.add_argument("--token", help="The token (asked for if left out)")
+    fig_sub.add_parser("logout", help="Remove the saved Figma token")
+    list_p = fig_sub.add_parser("list", help="List the screens (frames) of a Figma file")
+    list_p.add_argument("link", help="Figma link or file key")
+    list_p.add_argument("--refresh", action="store_true", help="Ask Figma again instead of using the last hour's copy")
+    imp_p = fig_sub.add_parser("import", help="Write React views from Figma screens")
+    imp_p.add_argument("link", help="Figma link: one screen (Copy link to selection), a page, or the whole file")
+    imp_p.add_argument("--screens", help="Screens by name or id, comma separated (see: askdiana figma list)")
+    imp_p.add_argument("--ai-key", help="Your AI key (default: ANTHROPIC_API_KEY or OPENAI_API_KEY from .env)")
+    imp_p.add_argument("--ai-provider", choices=["anthropic", "openai"], help="Which AI your key is for")
+    imp_p.add_argument("--ai-model", help="Model (default: claude-sonnet-5-5 or gpt-5)")
+    imp_p.add_argument("--ai-url", help="An OpenAI-compatible service instead, e.g. http://localhost:11434/v1")
+    imp_p.add_argument("--force", action="store_true", help="Replace files even if you changed them")
+    imp_p.add_argument("--redo", action="store_true", help="Write screens again even if their design hasn't changed")
+    imp_p.add_argument("--no-check", action="store_true", help="Skip the TypeScript check")
+    imp_p.add_argument("--refresh", action="store_true", help="Ask Figma again instead of using the last hour's copy")
+
     args = parser.parse_args()
     commands = {
         "init": cmd_init,
@@ -1448,12 +1579,17 @@ def main():
         "package": cmd_package,
         "deploy": cmd_deploy,
         "instance": cmd_instance,
+        "figma": cmd_figma,
     }
     command = commands.get(args.command)
     if command is None:
         parser.print_help()
         return
-    command(args)
+    try:
+        command(args)
+    except KeyboardInterrupt:  # Ctrl+C: stop quietly, without a traceback
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

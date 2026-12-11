@@ -11,7 +11,7 @@ Python SDK for building extensions that integrate with [Ask DIANA](https://askdi
 - Python 3.8+
 - An Ask DIANA developer account and API key (`askd_...` format)
 - SSH access to the `4SQCapital/askdiana-sdk` repository
-- A publicly reachable HTTPS URL for webhook delivery (use [ngrok](https://ngrok.com) during local development)
+- For production, nothing else: the platform hosts your extension. While developing, see [Local Development](#local-development)
 
 ## Installation
 
@@ -368,18 +368,71 @@ askdiana db validate                    # Check schema locally
 askdiana db push --install-id <uuid> --version 1.0.0  # Register + apply schemas
 askdiana package                        # Create deployment ZIP
 askdiana deploy                         # Package + upload to platform
+askdiana figma login                    # Save your Figma personal access token (this computer only)
+askdiana figma list <figma link>        # List the screens (frames) of a Figma file
+askdiana figma import <figma link>      # Write React views from Figma screens
 ```
+
+### Live development of React views
+
+In an extension made with `--ui react` or `--erp`, `npm run dev` does two things on every save:
+
+- updates a preview with hot reload at `http://localhost:5173` (the terminal shows the address);
+- rebuilds `static/`, which `askdiana dev` serves to AskDiana. Reopen the extension there to see it.
+
+The preview runs without AskDiana, so it has no user, theme or live data: use it for layout and
+styling. In an extension made earlier, copy `dev.mjs` from a new one and set `"dev": "node dev.mjs"`
+in `package.json`.
+
+### Import screens from Figma
+
+You need a Figma personal access token (Figma → Settings → Security, with the `current_user:read`
+and `file_content:read` permissions) and your own AI key. Importing needs no AskDiana API key.
+
+In an extension made with `askdiana init <name> --ui react` (after `npm install`):
+
+```bash
+cp .env.example .env     # Windows: copy .env.example .env — then add ANTHROPIC_API_KEY
+askdiana figma login     # once per computer
+askdiana figma import "https://www.figma.com/design/<file>/<name>?node-id=12-34"
+npm run build            # or keep `npm run dev` open to watch the screens appear
+```
+
+- Each screen becomes `views/figma/<screen>.tsx`, built with `askdiana-ui`, with its sample data at
+  the top and `TODO` comments where real data and actions go. `views/figma/screens.tsx` shows tabs
+  between the imported screens; images and icons go to `views/figma/assets/`. If the design has its
+  own menu and it reaches every screen, that menu switches screens and no tabs are added.
+- Dark mode: pale and dark brand colours get a dark version, and large dark areas such as a sidebar
+  keep their design colours.
+- The AI that writes the code uses your own key: `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from `.env`,
+  or `--ai-key`. `--ai-model` picks the model; `--ai-url` uses any OpenAI-compatible service instead
+  (for example Ollama at `http://localhost:11434/v1`). AskDiana itself is not involved.
+- The Figma token and the full Figma file stay on your computer. Only each chosen screen's layout
+  and a picture of it are sent to the AI.
+- Importing again replaces only files you haven't edited; an edited file gets the new version next
+  to it as `<screen>.figma.tsx`. `--force` replaces everything.
+- Running the command again only does what is missing: a screen already written from the same design
+  is left alone (`--redo` writes it again), and downloaded images and icons are kept. Figma rate limit
+  pauses of up to 5 minutes are waited out, and a screen that fails gets another round before the end.
+- While it runs, a status line shows the current step, the time and how much code has arrived, and
+  each screen appears in `npm run dev` as soon as it is written.
+- The code is checked with TypeScript, and errors are sent back to the AI once (`--no-check` to skip).
+- Figma limits API reads by your seat and the plan the file is in, and one import makes several. On a
+  View or Collab seat, or a file on the free Starter plan, it can be a few a month and the wait can be
+  days. A new token doesn't reset it. See [Figma's rate limits](https://developers.figma.com/docs/rest-api/rate-limits/).
 
 ## Local Development
 
-### Receiving webhooks with ngrok
+### Running against AskDiana
 
 ```bash
-python app.py           # Start your extension
-
-ngrok http 5000         # In another terminal — creates a public HTTPS tunnel
-# Use the https://xxxx.ngrok.io URL as your extension's webhook URL
+askdiana dev            # registers your local server and starts it
 ```
+
+Webhooks and chat messages are relayed to your computer, from any AskDiana. Views, your own routes
+and connector calls are requested straight from your URL: that works with a local AskDiana, while a
+hosted one needs an HTTPS tunnel. Run one (for example `ngrok http 5000`), put its address in
+`.askdiana.json` as `{"webhook_url": "https://..."}`, then run `askdiana dev --port 5000`.
 
 ### SSL on Windows
 
