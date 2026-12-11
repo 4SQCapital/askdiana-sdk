@@ -157,8 +157,14 @@ class FigmaClient:
             raise FigmaError("Figma can't find this file or screen. Check the link.")
         if r.status_code == 429:
             wait = _retry_after(r)
-            when = f"in about {duration(wait)}" if wait > _MAX_WAIT else "in a few minutes"
-            raise FigmaError(f"Figma's rate limit was reached. Try again {when}.")
+            if wait > _MAX_WAIT:
+                raise FigmaError(
+                    f"Figma's rate limit was reached. Try again in about {duration(wait)}. "
+                    "The limit depends on the plan of the Figma file and your seat (a free Starter "
+                    "plan allows only a few reads a month). A new token doesn't reset it; a file in "
+                    "a paid plan, or a copy of the design there, usually has a higher limit."
+                )
+            raise FigmaError("Figma's rate limit was reached. Try again in a few minutes.")
         if r.status_code != 200:
             raise FigmaError(f"Figma answered {r.status_code}: {r.text[:200]}")
         data = r.json()

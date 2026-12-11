@@ -1,5 +1,7 @@
 examples:
-  # Fill the nulls with: python -m tests.record_examples
+  # Example questions with the plan and the numbers you expect from your own data.
+  # Replace the nulls with those numbers. The kit does not read this file yet; it is
+  # here so your team has one place to write down what a right answer looks like.
   - id: total_amount
     question: What is the total amount?
     plan: { endpoints: [records], intent: overview }

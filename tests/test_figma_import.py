@@ -351,5 +351,27 @@ class DarkThemeAndMenuTest(unittest.TestCase):
             shutil.rmtree(root)
 
 
+class RateLimitMessageTests(unittest.TestCase):
+    def test_duration_uses_hours_and_days(self):
+        from askdiana.figma.progress import duration
+
+        self.assertEqual(duration(45), "45s")
+        self.assertEqual(duration(125), "2m 05s")
+        self.assertEqual(duration(3900), "1h 05m")
+        self.assertEqual(duration(5507 * 60), "3d 19h")
+
+    def test_long_wait_explains_the_plan_limit(self):
+        from askdiana.figma.client import FigmaClient
+
+        response = mock.Mock(status_code=429, headers={"Retry-After": str(5507 * 60)}, text="")
+        client = FigmaClient("token")
+        client.session = mock.Mock(get=mock.Mock(return_value=response))
+        with self.assertRaises(FigmaError) as raised:
+            client._get("/files/x", cache=False)
+        message = str(raised.exception)
+        self.assertIn("3d 19h", message)
+        self.assertIn("plan", message)
+
+
 if __name__ == "__main__":
     unittest.main()
