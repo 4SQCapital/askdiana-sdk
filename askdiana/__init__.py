@@ -2,6 +2,7 @@
 
 from .client import AskDianaClient
 from .context import ContextError, Persona, RequestContext, verify_context
+from .notify_email import SmtpNotConfigured, SmtpSettings
 from .models import (
     BooleanField,
     DateField,
@@ -32,6 +33,8 @@ __all__ = [
     "JsonField",
     "Persona",
     "RequestContext",
+    "SmtpNotConfigured",
+    "SmtpSettings",
     "StringField",
     "TextField",
     "WebhookVerificationError",

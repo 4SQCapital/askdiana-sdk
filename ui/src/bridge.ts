@@ -157,6 +157,37 @@ export const bridge = {
   },
 
   /**
+   * Show AskDiana's own upload window for an upload this extension started
+   * (`upload_id` from `client.upload_document`): the same steps, Cancel and
+   * Continue in background as a normal upload, then it lands in the user's
+   * upload dock. Resolves true when the host confirms (`upload-tracked`),
+   * false otherwise (an older host): show your own progress then, e.g. by
+   * polling `client.get_upload_status`.
+   */
+  trackUpload(uploadId: string, timeoutMs = 600): Promise<boolean> {
+    if (window.parent === window || !uploadId) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        window.removeEventListener("message", onMessage);
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const onMessage = (e: MessageEvent) => {
+        const msg = e.data;
+        if (
+          e.source === window.parent &&
+          msg?.source === "askdiana-host" &&
+          msg.type === "upload-tracked"
+        )
+          finish(!!(msg.payload as { ok?: boolean } | undefined)?.ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      window.addEventListener("message", onMessage);
+      post("track-upload", { uploadId });
+    });
+  },
+
+  /**
    * Keep the host iframe sized to this document's content. Posts a `resize`
    * immediately and on every content-size change. Returns a disconnect fn.
    * Use in views the host embeds inline (e.g. the chat `response` view),
