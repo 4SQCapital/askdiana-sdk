@@ -515,6 +515,22 @@ Every webhook request includes:
 
 Data Storage, Schema Management, and Install Info require no scope.
 
+## Email notifications
+
+`notify(..., email=True)` emails the same people it notifies, through **your own SMTP server**. Ask DIANA never sends extension emails; it only checks who may receive them. Set these in the extension's environment (for a hosted extension: developer portal → Settings → Environment variables):
+
+```bash
+SMTP_HOST=smtp.example.com
+SMTP_USER=notifications@example.com
+SMTP_PASSWORD=...
+SMTP_PORT=587                          # optional: 587, or 465 with SMTP_SECURITY=ssl
+SMTP_FROM=notifications@example.com    # optional, defaults to SMTP_USER
+SMTP_FROM_NAME=My Extension            # optional, defaults to the extension name
+SMTP_SECURITY=starttls                 # starttls (default), ssl, or none (local test servers only)
+```
+
+Without them, `email=True` raises `SmtpNotConfigured` before anyone is notified. You can also pass the settings in code: `notify(..., email=True, smtp=SmtpSettings(host=..., user=..., password=...))`. The result has `emailed`, `email_failed` (addresses that failed) and `email_error` when something failed.
+
 ## Examples
 
 See the `examples/` directory:
@@ -542,13 +558,15 @@ See also the standalone connectors in `connectors/`:
 | `search_documents(install_id, query, project_id, team_id, document_ids, limit)` | `documents:read` (+ `projects:read` / `teams:read`) | Search readable documents with Ask DIANA's hybrid search; returns matching chunks |
 | `list_project_documents(install_id, project_id, limit, offset)` | `projects:read` + `documents:read` | Documents shared into a project (members only) |
 | `list_team_documents(install_id, team_id, limit, offset)` | `teams:read` + `documents:read` | Documents shared with a team (members only) |
-| `upload_document(install_id, file_content, file_name, source_type, source_reference)` | `documents:write` | Upload a document |
+| `upload_document(install_id, file_content, file_name, source_type, source_reference, project_id, team_id)` | `documents:write` (+ `projects:read` / `teams:read`) | Upload a document; with `project_id` or `team_id` also share it with that project or team |
+| `get_upload_status(install_id, upload_id)` | `documents:write` | Live progress of that upload (`stage`, `progress` 0-100, `message`, `done`, `document_id`); poll until `done` |
 | `delete_document(install_id, document_id)` | `documents:write` | Delete a document |
 | `list_chats(install_id, limit, offset)` | `chats:read` | List user's chats |
 | `create_chat(install_id, title, message)` | `chats:write` | Create a new chat |
 | `get_chat_messages(install_id, chat_id, limit, offset)` | `chats:read` | Get chat messages |
 | `send_message(install_id, chat_id, message)` | `chats:write` | Send a message |
 | `get_user_profile(install_id)` | `user:profile` | Get user name, email, tenant |
+| `notify(install_id, title, user_ids, emails, message, link_params, email, smtp)` | `notifications:send` | Bell notification to people in the user's organization; with `email=True` also an email through your own SMTP server |
 | `get_install_info(install_id)` | *(none)* | Get install metadata and config |
 | `get_config(install_id, key=None)` | *(none)* | Get install config or a single key |
 | `get_scopes(install_id)` | *(none)* | Get granted scopes for this install |

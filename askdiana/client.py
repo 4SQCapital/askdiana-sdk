@@ -26,9 +26,12 @@ import copy
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import requests
+
+if TYPE_CHECKING:
+    from .notify_email import SmtpSettings
 
 
 def _install_info_ttl() -> int:
@@ -356,9 +359,17 @@ class AskDianaClient:
         message: Optional[str] = None,
         link_params: Optional[Dict[str, Any]] = None,
         email: bool = False,
+        smtp: Optional["SmtpSettings"] = None,
     ) -> Dict[str, Any]:
         """Put a notification in the bell of people in the user's organization,
         and with ``email=True`` email them too.
+
+        Emails go through **your own SMTP server**, never Ask DIANA's: set
+        ``SMTP_HOST``, ``SMTP_USER`` and ``SMTP_PASSWORD`` (and optionally
+        ``SMTP_PORT``, ``SMTP_FROM``, ``SMTP_FROM_NAME``, ``SMTP_SECURITY``) in
+        the extension's environment, or pass ``smtp=SmtpSettings(...)``.
+        Without them ``email=True`` raises ``SmtpNotConfigured`` before anyone
+        is notified. Ask DIANA still checks who may receive it.
 
         Clicking it opens your extension in Ask DIANA; ``link_params`` (e.g.
         ``{"post": "123"}``) are added to your UI page's URL so you can show
@@ -371,8 +382,14 @@ class AskDianaClient:
 
         Returns::
 
-            {"success": true, "notified": 1, "emailed": 1, "unknown": []}
+            {"success": true, "notified": 1, "emailed": 1, "unknown": [],
+             "email_failed": []}             # with email=True; "email_error" if any failed
         """
+        settings = None
+        if email:
+            from .notify_email import SmtpSettings
+
+            settings = smtp or SmtpSettings.from_env()  # raises SmtpNotConfigured
         body: Dict[str, Any] = {"title": title, "email": email}
         if user_ids:
             body["user_ids"] = user_ids
@@ -382,7 +399,19 @@ class AskDianaClient:
             body["message"] = message
         if link_params:
             body["link_params"] = link_params
-        return self._request("POST", "/notifications", install_id, json_body=body)
+        result = self._request("POST", "/notifications", install_id, json_body=body)
+        details = result.pop("email", None)
+        if details is None:  # no email asked for (or an older Ask DIANA)
+            result.setdefault("emailed", 0)
+            return result
+        from .notify_email import send_emails
+
+        sent, failed, error = send_emails(settings, details)
+        result["emailed"] = sent
+        result["email_failed"] = failed
+        if error:
+            result["email_error"] = error
+        return result
 
     def get_install_info(self, install_id: str) -> Dict[str, Any]:
         """Get install metadata (scopes, config, status).
@@ -409,10 +438,19 @@ class AskDianaClient:
         file_name: str,
         source_type: str = "extension",
         source_reference: Optional[str] = None,
+        project_id: Optional[str] = None,
+        team_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Upload a document on behalf of the installing user.
 
-        Requires scope: ``documents:write``
+        It is the user's own document. With ``project_id`` or ``team_id`` it is
+        also shared with that project or team, if the user may add documents
+        there: a project member (or an admin) for a project, an admin or a
+        manager of that team for a team. Otherwise the upload is refused (403) before
+        anything is stored.
+
+        Requires scope: ``documents:write`` (+ ``projects:read`` with
+        ``project_id``, ``teams:read`` with ``team_id``)
 
         Args:
             install_id: Install UUID from webhook payload.
@@ -420,18 +458,27 @@ class AskDianaClient:
             file_name: Original file name (e.g. ``report.pdf``).
             source_type: Source identifier (e.g. ``google_drive``).
             source_reference: Optional reference ID in the source system.
+            project_id: Optional project to share it with (from ``list_projects``).
+            team_id: Optional team to share it with (from ``list_teams``).
 
         Returns::
 
             {
                 "success": true,
-                "document": {"id": "...", "file_name": "...", ...},
+                "upload_id": "...",
+                "project_id": "...",          # or "team_id", when given
                 "message": "Document accepted for processing"
             }
         """
+        if project_id and team_id:
+            raise ValueError("Give project_id or team_id, not both")
         data: Dict[str, str] = {"source_type": source_type}
         if source_reference:
             data["source_reference"] = source_reference
+        if project_id:
+            data["project_id"] = project_id
+        if team_id:
+            data["team_id"] = team_id
 
         response = self._session.post(
             f"{self.base_url}/api/ext/documents/upload",
@@ -442,6 +489,32 @@ class AskDianaClient:
         )
         response.raise_for_status()
         return _json(response)
+
+    def get_upload_status(self, install_id: str, upload_id: str) -> Dict[str, Any]:
+        """Progress of an upload started with ``upload_document``, to show it live.
+
+        Poll it every second or two until ``done``. Kept for about 5 minutes
+        after the upload ends. Only the user who uploaded it can read it.
+
+        Requires scope: ``documents:write``
+
+        Returns::
+
+            {
+                "success": true,
+                "upload_id": "...",
+                "file_name": "plan.pdf",
+                "stage": "embedding",      # ... then "completed" or "error"
+                "progress": 40,            # 0-100
+                "message": "Embedding chunks",
+                "done": false,
+                "document_id": null        # set when completed
+            }
+
+        ``stage`` can also be ``"pending_mapping"``: a spreadsheet waits for the
+        user to map its columns in Ask DIANA (not ``done``; stop polling).
+        """
+        return self._request("GET", f"/documents/uploads/{upload_id}", install_id)
 
     def get_document(
         self,

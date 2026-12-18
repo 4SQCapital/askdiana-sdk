@@ -17,6 +17,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 - **`bridge.sendToChat(text)`** (askdiana-ui) — from the side panel, sends a prompt into the user's AskDiana chat in the extension's chat mode, as if they typed it (for example "Provide full details and analysis of case A-1057" when a row is opened). Resolves `"sent"`, `"busy"`, `"other_chat"` (a conversation in another mode is open), `"unavailable"`, `"no_chat"`, `"empty"`, or `"unsupported"` on a platform without the matching change.
 
+- **`bridge.trackUpload(uploadId)`** (askdiana-ui) — shows Ask DIANA's own upload window for an upload the extension started (`upload_id` from `client.upload_document`): the same steps, Cancel and Continue in background as a normal upload. Resolves `false` when the host doesn't confirm (an older platform), so the view can show its own progress instead.
+
+- **`client.get_upload_status(install_id, upload_id)`** — follow an upload started with `upload_document`: `stage`, `progress`, `message`, `done` and, once ready, `document_id`. Only the user who uploaded can read it. Needs a platform with `GET /api/ext/documents/uploads/<upload_id>`.
+
 - **`bridge.openModal(request)`** (askdiana-ui) — asks Ask DIANA to open a dialog over the whole app with the extension's `?view=modal` (`init.params` = `request`). Works from the side panel and, on platforms with the matching change, from chat response views. Resolves `false` when the host doesn't confirm, so the view can fall back to its own dialog.
 
 ### Fixed
