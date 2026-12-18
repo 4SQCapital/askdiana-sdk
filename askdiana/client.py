@@ -456,7 +456,9 @@ class AskDianaClient:
             install_id: Install UUID from webhook payload.
             file_content: Raw file bytes.
             file_name: Original file name (e.g. ``report.pdf``).
-            source_type: Source identifier (e.g. ``google_drive``).
+            source_type: Source identifier (e.g. ``google_drive``). Ask DIANA keeps the
+                original file unless it is a cloud drive (``google_drive``, ``onedrive``,
+                ``dropbox``, ``sharepoint``, ``box``), whose files stay in the drive.
             source_reference: Optional reference ID in the source system.
             project_id: Optional project to share it with (from ``list_projects``).
             team_id: Optional team to share it with (from ``list_teams``).
